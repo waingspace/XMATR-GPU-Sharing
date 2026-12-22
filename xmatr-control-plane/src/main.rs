@@ -63,7 +63,13 @@ async fn main() -> Result<()> {
         Some(url) => match db::connect_pool(url).await {
             Ok(pool) => {
                 info!("postgres pool connected");
-                Some(pool)
+                if let Err(e) = db::run_migrations(&pool).await {
+                    error!(error = %e, "schema migration failed; db-backed features disabled");
+                    None
+                } else {
+                    info!("schema migrations applied");
+                    Some(pool)
+                }
             }
             Err(e) => {
                 error!(error = %e, "postgres unavailable; db-backed features disabled");
