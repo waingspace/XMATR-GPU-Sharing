@@ -164,7 +164,9 @@ mod windows {
     use std::ptr;
 
     use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+    };
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
         FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
@@ -201,29 +203,42 @@ mod windows {
     /// `FWP_BYTE_BLOB` that points into it.
     fn self_relative_sd_blob(sddl: &str) -> Result<(Vec<u8>, FWP_BYTE_BLOB)> {
         let abs = sddl_to_security_descriptor(sddl)?;
-        let len = unsafe { GetSecurityDescriptorLength(abs.as_ptr()) };
+        let mut len = unsafe { GetSecurityDescriptorLength(abs.as_ptr()) };
         let mut buf = vec![0u8; len as usize];
-        let mut needed = len;
-        let ok = unsafe {
-            MakeSelfRelativeSD(
-                abs.as_ptr(),
-                buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
+        // MakeSelfRelativeSD may need a larger buffer than the absolute-SD
+        // length reported by GetSecurityDescriptorLength; on
+        // ERROR_INSUFFICIENT_BUFFER it writes the required size back and we
+        // retry once with a correctly-sized buffer (bounded to avoid loops).
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let mut needed = 0u32;
+            let ok = unsafe {
+                MakeSelfRelativeSD(
+                    abs.as_ptr(),
+                    buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
+                    &mut needed,
+                )
+            };
+            if ok != 0 {
+                return Ok((
+                    buf,
+                    FWP_BYTE_BLOB {
+                        size: needed,
+                        data: buf.as_mut_ptr(),
+                    },
+                ));
+            }
+            let gle = unsafe { GetLastError() };
+            if gle == ERROR_INSUFFICIENT_BUFFER && attempts < 3 && needed > len {
+                len = needed;
+                buf = vec![0u8; needed as usize];
+                continue;
+            }
             return Err(Error::Policy(format!(
-                "MakeSelfRelativeSD failed: gle={}",
-                unsafe { GetLastError() }
+                "MakeSelfRelativeSD failed: gle={gle}"
             )));
         }
-        Ok((
-            buf,
-            FWP_BYTE_BLOB {
-                size: needed,
-                data: buf.as_mut_ptr(),
-            },
-        ))
     }
 
     /// RAII wrapper around an open Fwpm engine. The runtime uses a DYNAMIC

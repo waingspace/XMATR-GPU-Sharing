@@ -146,6 +146,15 @@ pub enum EndpointError {
 /// pipe-name injection, null bytes). Used for both the temp-dir name and the
 /// per-task named pipe / WFP filter tag (S4).
 pub fn validate_task_id(id: &str) -> Result<()> {
+    // Reject leading/trailing whitespace rather than silently trimming: callers
+    // use the raw value for temp-dir names and pipe names, so a "trimmed but
+    // used raw" mismatch would be a security hole. An all-whitespace id is
+    // caught by the empty check below.
+    if id != id.trim() {
+        return Err(Error::Policy(
+            "task_id must not have leading or trailing whitespace".into(),
+        ));
+    }
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err(Error::Policy("task_id must not be empty".into()));
@@ -417,7 +426,20 @@ mod tests {
     #[test]
     fn task_id_must_be_a_safe_single_path_component() {
         assert!(validate_task_id("task-001").is_ok());
-        for bad in ["", "  ", "../etc", "a/b", "a\\b", "a:b", ".", "..", "a\0b"] {
+        for bad in [
+            "",
+            "  ",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "a:b",
+            ".",
+            "..",
+            "a\0b",
+            " task-001",
+            "task-001 ",
+            "  task-001  ",
+        ] {
             assert!(
                 validate_task_id(bad).is_err(),
                 "should reject task_id '{bad}'"

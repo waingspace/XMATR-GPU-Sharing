@@ -110,14 +110,18 @@ if (-not (Test-Administrator)) {
 New-Item -ItemType Directory -Force -Path $WorkingDir | Out-Null
 
 # Resolve the worker account SID (S1): used for the secrets-dir ACL grant and
-# the sublayer delegated SD. Failures degrade gracefully with a warning.
+# the sublayer delegated SD. When a worker account is explicitly supplied, a
+# resolution failure is fatal — the W-04 ACL and sublayer SD would otherwise be
+# silently built against the wrong/absent identity.
 $workerSid = $null
-try {
-    $workerSid = ([System.Security.Principal.NTAccount]$WorkerAccount).Translate(
-        [System.Security.Principal.SecurityIdentifier]).Value
-    Write-Host "Worker account '$WorkerAccount' -> SID $workerSid"
-} catch {
-    Write-Warning "Could not resolve worker account '$WorkerAccount' to a SID: $_"
+if ($PSBoundParameters.ContainsKey('WorkerAccount')) {
+    try {
+        $workerSid = ([System.Security.Principal.NTAccount]$WorkerAccount).Translate(
+            [System.Security.Principal.SecurityIdentifier]).Value
+        Write-Host "Worker account '$WorkerAccount' -> SID $workerSid"
+    } catch {
+        throw "Could not resolve worker account '$WorkerAccount' to a SID: $_"
+    }
 }
 
 if ($InstallSublayer) {
@@ -163,7 +167,7 @@ Add-Result 'W-02' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
 # ---------------------------------------------------------------------------
 $w03a = @'
 Set-Content -Path marker.txt -Value 'secret-from-a' -Encoding ASCII
-Start-Sleep 90
+Start-Sleep 20
 '@
 $aArg = @('supervisor', 'run', '--task-id', 'w03-a', '--working-dir', $WorkingDir,
           '--', 'powershell', '-NoProfile', '-Command', $w03a)
@@ -196,11 +200,22 @@ try {
 }
 '@
 $r = Invoke-Probe -TaskId 'w03-b' -Command $w03b
-try { Stop-Process -Id $aProc.Id -Force -ErrorAction Stop } catch {}
+# Let A exit on its own so TaskProcess::Drop cleans its temp dir (B-WP4-6).
+# Force-killing A would skip Drop, leaving w03-a behind and tripping W-10.
+$aExited = $false
+try {
+    Wait-Process -Id $aProc.Id -Timeout 30 -ErrorAction Stop
+    $aExited = $aProc.HasExited
+} catch {
+    $aExited = $false
+}
+if (-not $aExited) {
+    try { Stop-Process -Id $aProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+}
 Remove-Item $aOut -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800  # let A's Drop remove its temp dir (W-10)
-$note = "cross-task read denied (B exit=$($r.ExitCode); 0=denied,1=leak,2=not-found); A ready=$aReady"
-Add-Result 'W-03' $(if ($aReady -and $r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) $note
+$note = "cross-task read denied (B exit=$($r.ExitCode); 0=denied,1=leak,2=not-found); A ready=$aReady A exited=$aExited"
+Add-Result 'W-03' $(if ($aReady -and $r.ExitCode -eq 0 -and $aExited) { 'PASS' } else { 'FAIL' }) $note
 
 # ---------------------------------------------------------------------------
 # W-04  Secrets dir invisible to task SID (ACL = worker + SYSTEM only; S1).
@@ -221,14 +236,14 @@ try {
 } catch [System.UnauthorizedAccessException] {
     exit 0
 } catch [System.Management.Automation.ItemNotFoundException] {
-    exit 0
+    exit 2
 } catch {
-    exit 0
+    exit 3
 }
 '@
 $r = Invoke-Probe -TaskId 'w04-secrets' -Command $w04
 Add-Result 'W-04a' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "secrets dir denied to task SID (exit=$($r.ExitCode); workerSid=$([bool]$workerSid))"
+    "secrets dir denied to task SID (exit=$($r.ExitCode); 0=denied,1=leak,2=not-found,3=other; workerSid=$([bool]$workerSid))"
 Add-Result 'W-04b' 'MANUAL' `
     "task process has no handle to \Device\Bfp / FwpmEngine* — inspect with Process Hacker or handle.exe while a probe runs; or run 'netsh wfp show filters' as the task SID and confirm access denied"
 

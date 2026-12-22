@@ -98,6 +98,24 @@ $cred = Get-Credential -UserName xmatr-worker -Message "Run probes as xmatr-work
 .\scripts\windows\verify_w01_w10.ps1 -Build -WorkerAccount xmatr-worker -WorkerCredential $cred
 ```
 
+### Reinstalling the sublayer after a worker-SID change
+
+`install-sublayer` registers the sublayer once with a delegated SD granting the
+`xmatr-worker` SID add/remove rights. `FwpmSubLayerAdd0` returns
+`FWP_E_ALREADY_EXISTS` when the sublayer already exists and **does not update
+its delegated SD**, so re-running `install-sublayer --worker-sid <new-sid>`
+after the worker account (or its SID) changes is a no-op: the old SID keeps the
+rights and the new one cannot manage filters (W-05/W-10 regress).
+
+When the worker SID changes, **delete the existing sublayer first**, then
+reinstall:
+
+```powershell
+# Elevated. Remove by the fixed XMATR sublayer GUID.
+netsh wfp delete sublayer "{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}"
+# Then reinstall with the new worker SID (step 2 above).
+```
+
 The harness prints a `W-01 .. W-10` PASS/FAIL/MANUAL table and exits 0 only when
 every auto-asserted item passes. MANUAL items (W-04b WFP-handle, W-09 GPU) are
 listed with the exact manual procedure; they are **not** counted as passed until
