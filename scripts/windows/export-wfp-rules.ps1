@@ -183,19 +183,24 @@ foreach ($f in $xmatr) {
 }
 
 # --- Emit artifacts ---------------------------------------------------------
-$xmatr | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $filtersJson -Encoding utf8
+# Skip artifact writes when there are no XMATR filters (fail-closed path: an
+# anomaly is already recorded above and the script exits 1 below); avoid
+# emitting null JSON or a header-only CSV.
+if ($xmatr.Count -gt 0) {
+    $xmatr | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $filtersJson -Encoding utf8
 
-$flat = foreach ($f in $xmatr) {
-    [pscustomobject]@{
-        filterId = $f.filterId
-        name = $f.name
-        action = $f.action
-        layerKey = $f.layerKey
-        weight = $f.weight
-        conditionFields = ($f.conditionFields -join ";")
+    $flat = foreach ($f in $xmatr) {
+        [pscustomobject]@{
+            filterId = $f.filterId
+            name = $f.name
+            action = $f.action
+            layerKey = $f.layerKey
+            weight = $f.weight
+            conditionFields = ($f.conditionFields -join ";")
+        }
     }
+    $flat | Export-Csv -LiteralPath $filtersCsv -NoTypeInformation -Encoding utf8
 }
-$flat | Export-Csv -LiteralPath $filtersCsv -NoTypeInformation -Encoding utf8
 
 $summary = @(
     "XMATR WFP audit export"

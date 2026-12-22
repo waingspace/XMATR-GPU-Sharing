@@ -102,6 +102,18 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+### Testing
+
+`cargo test` runs the full suite. The mTLS node-channel integration tests
+(`tests/mtls.rs`) and revocation regression tests (`tests/node_registration_db.rs`)
+require a real PostgreSQL and are gated on `XMATR_TEST_DATABASE_URL` — they
+auto-skip locally when it is unset (CI provisions a Postgres service). To run
+them locally, point the variable at a throwaway database:
+
+```sh
+XMATR_TEST_DATABASE_URL=postgres://xmatr:xmatr@127.0.0.1:5432/xmatr cargo test
+```
+
 ### Running the control plane locally
 
 For a quick local run, bring up only the data-plane dependencies and run the

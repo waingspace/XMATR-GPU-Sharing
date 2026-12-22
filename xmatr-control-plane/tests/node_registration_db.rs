@@ -4,8 +4,9 @@
 //! and the stored `node_id` must embed the ed25519 public key the control plane
 //! verified the registration signature with.
 //!
-//! Skipped automatically when `XMATR_TEST_DATABASE_URL` is unset (CI without a
-//! Postgres). When set, the test creates an isolated throwaway schema so it
+//! Skipped automatically when `XMATR_TEST_DATABASE_URL` is unset (e.g. local
+//! dev without a Postgres). CI provides a Postgres service, so these run there.
+//! When set, the test creates an isolated throwaway schema so it
 //! never touches real data, and drops it on exit.
 
 mod common;
