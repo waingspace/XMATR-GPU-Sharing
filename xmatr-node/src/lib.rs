@@ -9,5 +9,6 @@ pub mod client;
 pub mod error;
 pub mod identity;
 pub mod register;
+pub mod supervisor;
 
 pub use error::{Error, Result};

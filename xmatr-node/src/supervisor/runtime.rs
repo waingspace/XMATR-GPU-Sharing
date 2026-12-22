@@ -1,0 +1,405 @@
+//! Task Runtime launch: applies every P0 isolation control then spawns the
+//! task process under the restricted token inside the Job Object (W-01..W-10).
+//!
+//! The launch configuration is validated in portable code; the Win32 execution
+//! is `#[cfg(windows)]`. On non-Windows hosts `launch` returns a clear error so
+//! the CLI can report "requires Windows" instead of silently no-op'ing.
+
+use std::path::PathBuf;
+
+use crate::error::{Error, Result};
+
+#[cfg(windows)]
+use super::acl::{apply_sddl_to_handle, apply_sddl_to_path};
+#[cfg_attr(not(windows), allow(unused_imports))]
+use super::acl::{task_pipe_sddl, temp_dir_sddl};
+#[cfg_attr(not(windows), allow(unused_imports))]
+use super::job::JobConfig;
+#[cfg(windows)]
+use super::job::JobObject;
+#[cfg_attr(not(windows), allow(unused_imports))]
+use super::policy::EnvPolicy;
+use super::policy::{validate_task_id, NetworkPolicy, TaskLimits};
+#[cfg_attr(not(windows), allow(unused_imports))]
+use super::token::task_sid_string;
+#[cfg(windows)]
+use super::token::RestrictedToken;
+#[cfg(windows)]
+use super::watchdog::{Watchdog, WatchdogConfig};
+use super::wfp::build_task_filters;
+#[cfg(windows)]
+use super::wfp::WfpEngine;
+
+/// Configuration for launching one task Runtime under isolation.
+#[derive(Debug, Clone)]
+pub struct TaskLaunch {
+    pub task_id: String,
+    /// Command + arguments (argv[0] is the executable).
+    pub command: Vec<String>,
+    pub working_dir: PathBuf,
+    pub limits: TaskLimits,
+    pub network: NetworkPolicy,
+    /// Inherited environment before sanitization.
+    pub env: Vec<(String, String)>,
+}
+
+impl TaskLaunch {
+    pub fn validate(&self) -> Result<()> {
+        // task_id must be a safe single path component (S4): it is used verbatim
+        // for the temp-dir name, the named-pipe name, and the WFP filter tag.
+        validate_task_id(&self.task_id)?;
+        if self.command.is_empty() || self.command[0].trim().is_empty() {
+            return Err(Error::Policy("command must not be empty".into()));
+        }
+        self.limits.validate()?;
+        // Network policy carries already-validated endpoints, but re-check that
+        // the filter set builds (fail-closed) before launching.
+        let _ = build_task_filters(&self.network)?;
+        Ok(())
+    }
+}
+
+/// The platform-specific outcome of a launch: a guard that owns every handle
+/// and cleans up on drop (W-10). On Windows this holds the process, job, token,
+/// WFP engine + filter keys, and the named pipe.
+pub struct TaskProcess {
+    #[allow(dead_code)]
+    inner: TaskProcessInner,
+}
+
+#[cfg(windows)]
+struct TaskProcessInner {
+    process_handle: windows_sys::Win32::Foundation::HANDLE,
+    thread_handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+    job: JobObject,
+    #[allow(dead_code)]
+    token: RestrictedToken,
+    #[allow(dead_code)]
+    engine: WfpEngine,
+    filter_keys: Vec<windows_sys::core::GUID>,
+    pipe_handle: windows_sys::Win32::Foundation::HANDLE,
+    temp_dir: PathBuf,
+    watchdog: Watchdog,
+}
+
+#[cfg(not(windows))]
+struct TaskProcessInner;
+
+impl TaskProcess {
+    pub fn pid(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            Some(self.inner.pid)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Block until the task process exits, returning its exit code.
+    pub fn wait(&mut self) -> Result<u32> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{GetLastError, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{
+                GetExitCodeProcess, WaitForSingleObject, INFINITE,
+            };
+            let wait = unsafe { WaitForSingleObject(self.inner.process_handle, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                self.inner.watchdog.stop();
+                return Err(Error::Policy(format!(
+                    "WaitForSingleObject failed: gle={}",
+                    unsafe { GetLastError() }
+                )));
+            }
+            let mut code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.inner.process_handle, &mut code) };
+            self.inner.watchdog.stop();
+            if ok == 0 {
+                return Err(Error::Policy(format!(
+                    "GetExitCodeProcess failed: gle={}",
+                    unsafe { GetLastError() }
+                )));
+            }
+            Ok(code)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(Error::Policy(
+                "supervisor isolation requires Windows".into(),
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TaskProcess {
+    fn drop(&mut self) {
+        // Stop the watchdog FIRST: its polling thread holds the job handle and
+        // may call TerminateJobObject; the job/process handles drop in field
+        // declaration order after this body, so joining the thread up front
+        // eliminates any use-after-close window (B-WP4-5). stop() is idempotent.
+        self.inner.watchdog.stop();
+        // Remove WFP filters, close the pipe, kill the job (kill-on-close ends
+        // the process tree), then delete the temp dir. Order matters: filters
+        // out first, then the process tree, then scratch.
+        self.inner.engine.remove_filters(&self.inner.filter_keys);
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.inner.pipe_handle);
+            windows_sys::Win32::Foundation::CloseHandle(self.inner.process_handle);
+            windows_sys::Win32::Foundation::CloseHandle(self.inner.thread_handle);
+        }
+        let _ = std::fs::remove_dir_all(&self.inner.temp_dir);
+    }
+}
+
+/// Launch the task under full isolation. On Windows this is the real path; on
+/// any other platform it returns an error (the CLI surfaces it clearly).
+pub fn launch(cfg: &TaskLaunch) -> Result<TaskProcess> {
+    cfg.validate()?;
+    launch_inner(cfg)
+}
+
+#[cfg(not(windows))]
+fn launch_inner(_cfg: &TaskLaunch) -> Result<TaskProcess> {
+    Err(Error::Policy(
+        "supervisor runtime isolation is only implemented for Windows (cfg(windows)); \
+         run this on the Windows A2000 node"
+            .into(),
+    ))
+}
+
+#[cfg(windows)]
+fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let task_sid = task_sid_string(&cfg.task_id);
+    let limits_cfg = JobConfig::from_limits(&cfg.limits)?;
+
+    // 1. Temp dir + ACL (only task SID + SYSTEM, no xmatr-worker). W-03.
+    let temp_dir = cfg.working_dir.join(&cfg.task_id);
+    std::fs::create_dir_all(&temp_dir)?;
+    apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid)?)?;
+
+    // 2. Job Object (process/memory/CPU/duration limits + kill-on-close). W-06/W-07.
+    let job = JobObject::create(&limits_cfg)?;
+
+    // 3. Restricted token: privileges disabled, xmatr-worker groups deny-only,
+    //    access restricted to the task SID, Medium integrity. W-01/W-02.
+    let token = RestrictedToken::build(&task_sid)?;
+
+    // 4. WFP: default-deny outbound with explicit IP:port permits. W-05.
+    let engine = WfpEngine::open_dynamic()?;
+    let filters = build_task_filters(&cfg.network)?;
+    let filter_keys = engine.apply_task_filters(&cfg.task_id, &task_sid, &filters)?;
+
+    // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = task SID + SYSTEM. W-04.
+    let pipe_name = format!(r"\\.\pipe\xmatr-task-{}", cfg.task_id);
+    let pipe_handle = create_task_pipe(&pipe_name, &task_sid)?;
+
+    // 6. Sanitized environment (strip cloud creds / tokens / user paths). W-04.
+    let env_block = build_env_block(&cfg.env);
+
+    // 7. Spawn under the restricted token, suspended, then assign to the job and
+    //    resume so the process never runs outside the job.
+    let mut cmd_wide = to_wide(&join_command_line(&cfg.command));
+    let cwd_wide = to_wide_os(&temp_dir);
+    let mut si = unsafe { std::mem::zeroed::<STARTUPINFOW>() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi = unsafe { std::mem::zeroed::<PROCESS_INFORMATION>() };
+
+    let creation_flags: u32 =
+        CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            token.handle(),
+            ptr::null(),
+            cmd_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0, // bInheritHandles = FALSE: the pipe is not inherited by the task
+            creation_flags,
+            env_block.as_ptr() as *const _,
+            cwd_wide.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        let gle = unsafe { GetLastError() };
+        return Err(Error::Policy(format!(
+            "CreateProcessAsUserW failed: gle={gle} (task {})",
+            cfg.task_id
+        )));
+    }
+
+    job.assign_process(pi.hProcess).map_err(|e| {
+        unsafe { CloseHandle(pi.hProcess) };
+        unsafe { CloseHandle(pi.hThread) };
+        e
+    })?;
+    unsafe { ResumeThread(pi.hThread) };
+
+    tracing::info!(
+        task_id = %cfg.task_id,
+        pid = pi.dwProcessId,
+        "launched task runtime under isolation"
+    );
+
+    let job_handle = job.handle();
+    let watchdog = Watchdog::start(
+        job_handle,
+        temp_dir.clone(),
+        pi.dwProcessId,
+        WatchdogConfig::from_limits(&cfg.limits),
+    );
+
+    Ok(TaskProcess {
+        inner: TaskProcessInner {
+            process_handle: pi.hProcess,
+            thread_handle: pi.hThread,
+            pid: pi.dwProcessId,
+            job,
+            token,
+            engine,
+            filter_keys,
+            pipe_handle,
+            temp_dir,
+            watchdog,
+        },
+    })
+}
+
+#[cfg(windows)]
+fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
+    use std::ptr;
+    let wide = to_wide(name);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            65536,
+            65536,
+            0,
+            &sa,
+        )
+    };
+    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(Error::Policy(format!(
+            "CreateNamedPipeW failed: gle={}",
+            unsafe { GetLastError() }
+        )));
+    }
+    apply_sddl_to_handle(handle, &task_pipe_sddl(task_sid)?)?;
+    Ok(handle)
+}
+
+/// Build the Unicode environment block for CreateProcessAsUserW:
+/// `NAME=VALUE\0` pairs followed by an extra `\0`, UTF-16, sanitized through
+/// the env policy.
+#[cfg(windows)]
+fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
+    let policy = EnvPolicy::default();
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in policy.sanitize(env) {
+        let pair = format!("{k}={v}");
+        block.extend(OsStr::new(&pair).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = OsStr::new(s).encode_wide().collect();
+    v.push(0);
+    v
+}
+
+#[cfg(windows)]
+fn to_wide_os(p: &std::path::Path) -> Vec<u16> {
+    let mut v: Vec<u16> = OsStr::new(p).encode_wide().collect();
+    v.push(0);
+    v
+}
+
+/// Quote argv entries for the Windows command line. Each element is wrapped in
+/// double quotes if it contains whitespace or a quote; embedded quotes are
+/// escaped with backslash.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn join_command_line(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.chars().any(|c| c.is_whitespace() || c == '"') {
+                let escaped = a.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_validates_task_id_and_command() {
+        let mut cfg = valid_launch();
+        cfg.task_id = "  ".into();
+        assert!(launch(&cfg).is_err() || cfg.validate().is_err());
+
+        let mut cfg2 = valid_launch();
+        cfg2.command.clear();
+        assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn command_line_quoting() {
+        let args = vec![
+            "python".to_string(),
+            "run task.py".to_string(),
+            "--x".to_string(),
+        ];
+        let line = join_command_line(&args);
+        assert!(line.starts_with("python "));
+        assert!(line.contains("\"run task.py\""));
+        assert!(line.ends_with(" --x"));
+    }
+
+    fn valid_launch() -> TaskLaunch {
+        TaskLaunch {
+            task_id: "t-1".into(),
+            command: vec!["python".into(), "probe.py".into()],
+            working_dir: std::env::temp_dir(),
+            limits: TaskLimits::default(),
+            network: NetworkPolicy::default(),
+            env: vec![],
+        }
+    }
+}

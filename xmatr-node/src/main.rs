@@ -40,6 +40,13 @@ async fn main() -> Result<(), Error> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("info")))
         .init();
 
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(|s| s.as_str()) == Some("supervisor") {
+        let cli = xmatr_node::supervisor::SupervisorCli::parse_from(&argv[1..]);
+        let code = xmatr_node::supervisor::run(cli)?;
+        std::process::exit(code);
+    }
+
     let args = Args::parse();
     let secrets_dir = args
         .secrets_dir
