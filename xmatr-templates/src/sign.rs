@@ -147,4 +147,17 @@ mod tests {
         let bytes = canonical_payload(&v);
         assert_eq!(bytes, br#"{"a":{"y":0,"z":1},"b":2}"#);
     }
+
+    #[test]
+    fn canonical_payload_preserves_non_ascii_and_float_format() {
+        // Non-ASCII strings are emitted as raw UTF-8 (no \u escaping) and floats
+        // keep a stable representation. This must agree byte-for-byte with the
+        // Python verifier's canonical_payload (see sdk/tests/test_signing.py).
+        let v = serde_json::json!({"z": 1.5, "a": "café", "n": {"b": 2.0, "a": 0.0}});
+        let bytes = canonical_payload(&v);
+        assert_eq!(
+            bytes,
+            "{\"a\":\"café\",\"n\":{\"a\":0.0,\"b\":2.0},\"z\":1.5}".as_bytes()
+        );
+    }
 }

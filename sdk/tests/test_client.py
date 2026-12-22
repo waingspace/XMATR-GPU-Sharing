@@ -6,8 +6,6 @@ import pytest
 
 from xmatr_sdk import TlsConfigError, XMATRClient, XmatrClient, TaskRequest
 
-REPO_ROOT = __import__("pathlib").Path(__file__).resolve().parents[2]
-
 
 def test_verify_ssl_false_is_rejected():
     with pytest.raises(TlsConfigError):
@@ -20,11 +18,40 @@ def test_verify_ssl_true_default_accepted():
     client.close()
 
 
-def test_ca_bundle_real_pem_loads():
+def test_ca_bundle_real_pem_loads(tmp_path):
     # httpx loads the CA bundle at transport construction; a valid PEM must not
-    # raise and must enable verification (the client builds successfully).
-    ca = REPO_ROOT / "certs" / "ca.crt"
-    client = XmatrClient("https://api.example.com", ca_bundle=str(ca))
+    # raise and must enable verification (the client builds successfully). The
+    # cert is generated in tmp_path so the test never depends on a local,
+    # untracked certs/ tree — clean-checkout reproducible.
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "xmatr-test-ca")]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(
+            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+        )
+        .not_valid_after(
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    ca_pem = tmp_path / "ca.crt"
+    ca_pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    client = XmatrClient("https://api.example.com", ca_bundle=str(ca_pem))
     client.close()
 
 

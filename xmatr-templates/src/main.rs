@@ -48,6 +48,12 @@ fn cmd_generate_key(args: &[String]) -> Result<(), String> {
     let (pub_hex, der) = generate_keypair().map_err(|e| e.to_string())?;
     if let Some(out) = flag_value(args, "--out") {
         std::fs::write(&out, &der).map_err(|e| format!("write key: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod key: {e}"))?;
+        }
         eprintln!("wrote private key (PKCS#8 DER) to {out}");
     } else {
         eprintln!("no --out given; private key DER NOT persisted (use --out to save it)");

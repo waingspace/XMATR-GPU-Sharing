@@ -104,8 +104,8 @@
   },
   "result_retention_days": 30,
   "schema_version": "1.0",
-  "semver": "MAJOR.MINOR.PATCH",
-  "signature": "ncDaDBSlgJgis9TLKGqe9T3sXZzWmitWw2i/7yjNnS+m0CgcYnGi6iyEKpACWBEBAunD0IexE9wLROGGbMaSCw==",
+  "semver": "1.0.0",
+  "signature": "oq1RT8uDFNyg6GxxZcPWkhnvYDehhE0HxThPLjTzOA7KU3AB0EGqcwOfuQ8nyk3YvVhiJg37H1GbZbk5dBEFBg==",
   "supported_hardware": {
     "fallback_cpu": true,
     "min_cuda_version": "12.0",

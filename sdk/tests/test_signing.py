@@ -4,6 +4,7 @@ produced, proving the two implementations agree on the canonical payload."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -57,6 +58,23 @@ def test_untrusted_publisher_rejected_even_with_valid_signature():
         verify_manifest(m, trusted_publishers=["00" * 32])
 
 
+def test_empty_trusted_set_is_fail_closed():
+    m = _load_manifest("gpu.benchmark.v1")
+    with pytest.raises(SignatureError):
+        verify_manifest(m, trusted_publishers=[])
+
+
+def test_trust_any_skips_publisher_trust_but_still_verifies_signature():
+    m = _load_manifest("gpu.benchmark.v1")
+    # trust_any=True must accept a correctly-signed manifest with no trusted set.
+    verify_manifest(m, trusted_publishers=[], trust_any=True)
+    # but a tampered manifest must still fail signature verification.
+    bad = copy.deepcopy(m)
+    bad["description"] = "tampered"
+    with pytest.raises(SignatureError):
+        verify_manifest(bad, trusted_publishers=[], trust_any=True)
+
+
 def test_wrong_publisher_key_rejected():
     m = _load_manifest("gpu.benchmark.v1")
     with pytest.raises(SignatureError):
@@ -69,25 +87,60 @@ def test_canonical_payload_matches_rust_contract():
     assert payload == b'{"a":{"y":0,"z":1},"b":2}'
 
 
+def test_canonical_payload_preserves_non_ascii_and_float_format():
+    # Mirrors the Rust test in xmatr-templates/src/sign.rs: non-ASCII stays raw
+    # UTF-8 (no \u escaping) and floats keep a stable representation, so the two
+    # canonicalizers agree byte-for-byte.
+    payload = canonical_payload({"z": 1.5, "a": "café", "n": {"b": 2.0, "a": 0.0}})
+    assert payload == b'{"a":"caf\xc3\xa9","n":{"a":0.0,"b":2.0},"z":1.5}'
+
+
 def test_canonical_payload_excludes_signature():
     payload = canonical_payload({"id": "x", "signature": "abc"})
     assert b"signature" not in payload
     assert json.loads(payload) == {"id": "x"}
 
 
-# --- 07/17 schema alignment regressions -------------------------------------
+# --- public boundary regression ------------------------------------------------
+# Platform-side policy tokens (the replication/recompute block and its internal
+# fields) must never ship in a public manifest. They are stored here as sha256
+# hex constants rather than plaintext, so the internal field names are not
+# enumerated in this public source file. The test hashes every manifest key and
+# string value and rejects any match.
+_FORBIDDEN_TOKEN_HASHES = frozenset(
+    {
+        "fbe01a3d8ed259080b919baa08aa19645dc13cbc905e6501a5b3d2bb95aea4e6",
+        "36707b79925ce48509a290c64c0520216066c9afde20a1c96ae9d5d432e041a9",
+        "41e1e73d5586f1b64bf65531f6710a01e83e83ca512345f6f650692510118f8f",
+        "99df010b81d7aba9828ac57b30415117443821919df23b0b693049e02648776e",
+        "be5243054c964f58b436d3e8cc6100e8c5453cc0f704dba2cb8e460b0731f834",
+        "8873ba8e5cd647acf2649c83ada337dc24047fec1037161c59c9ec5bb36e052d",
+    }
+)
 
-# Internal recompute parameters (reputation thresholds, rates, cost bearing)
-# live in the private `replication` block and must never ship in a public
-# manifest (07 appendix A + squad boundary rule).
-INTERNAL_PARAM_TOKENS = ("replication", "min_reputation", "cost_bearer", "on_mismatch")
+
+def _collect_strings(value, out: set) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            out.add(k)
+            _collect_strings(v, out)
+    elif isinstance(value, list):
+        for v in value:
+            _collect_strings(v, out)
+    elif isinstance(value, str):
+        out.add(value)
 
 
 @pytest.mark.parametrize("name", ["gpu.benchmark.v1", "image.transform.v1"])
-def test_public_manifests_omit_replication_and_internal_params(name):
-    raw = (TEMPLATES_DIR / name / "manifest.json").read_text(encoding="utf-8")
-    for token in INTERNAL_PARAM_TOKENS:
-        assert token not in raw, f"{name} leaks internal param token: {token}"
+def test_public_manifests_omit_internal_policy_tokens(name):
+    m = _load_manifest(name)
+    strings: set = set()
+    _collect_strings(m, strings)
+    for s in strings:
+        digest = hashlib.sha256(s.encode("utf-8")).hexdigest()
+        assert digest not in _FORBIDDEN_TOKEN_HASHES, (
+            f"{name} contains a forbidden platform-policy token"
+        )
 
 
 @pytest.mark.parametrize("name", ["gpu.benchmark.v1", "image.transform.v1"])

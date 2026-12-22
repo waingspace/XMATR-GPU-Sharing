@@ -84,6 +84,11 @@ When the control plane uses a private/internal CA, pass its PEM bundle via
 `ca_bundle` (or the `XMATR_CA_BUNDLE` env var). The bundle is loaded into the
 HTTP transport's trust store at construction time.
 
+`from_env()` defaults `XMATR_API_URL` to `http://127.0.0.1:8090` for local
+development only. Plain HTTP is **not** suitable for production — where TLS
+verification cannot protect the connection, always point the SDK at an
+`https://` endpoint with a real CA bundle.
+
 ## Verifying a signed template manifest
 
 ```python

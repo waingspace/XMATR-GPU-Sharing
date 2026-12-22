@@ -100,7 +100,7 @@ mod tests {
         let doc = serde_json::json!({
             "template_id": id,
             "version": "1.0.0",
-            "semver": "MAJOR.MINOR.PATCH",
+            "semver": "1.0.0",
             "author": "XMATR Official",
             "image": {"runtime": "python", "runtime_version": "3.11", "entrypoint": "main.py"},
             "supported_hardware": {"min_cuda_version": "12.0", "required_vram_mb": 512, "fallback_cpu": true},

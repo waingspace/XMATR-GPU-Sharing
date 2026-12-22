@@ -13,19 +13,17 @@ module that the node executes.
 
 ## Manifest schema and public boundary
 
-Manifests follow the field set in Private doc 07 (附录 A) and 17 §1:
-`template_id`, `version`/`semver`, `author`, `image`, `supported_hardware`,
-`input_schema`, `output_schema`, `resource_limits`, `network_policy`,
-`execution`, `verification`, `data_classification`, `result_retention_days`,
-`license` (and `input_safety` for `image.transform.v1`), plus the signing
-metadata `publisher`, `created_at`, `signature`.
+Manifests follow the public field set: `template_id`, `version`/`semver`,
+`author`, `image`, `supported_hardware`, `input_schema`, `output_schema`,
+`resource_limits`, `network_policy`, `execution`, `verification`,
+`data_classification`, `result_retention_days`, `license` (and `input_safety`
+for `image.transform.v1`), plus the signing metadata `publisher`, `created_at`,
+`signature`.
 
-The 07 examples also include a `replication` block carrying **internal**
-parameters (recompute rates, `min_reputation`, `tolerance`, `cost_bearer`,
-`on_mismatch`). Those are platform-side policy and are **not** published here:
-P0 disables recompute, so the public manifests omit `replication` entirely. The
-recompute strategy is governed by the platform, not by the public template
-artifact.
+Platform-side policy fields (including the replication/recompute block) are
+governed by the platform and are **not** published here: P0 disables recompute,
+so the public manifests omit that block entirely. The recompute strategy is set
+by the platform, not by the public template artifact.
 
 ## Signing scheme
 

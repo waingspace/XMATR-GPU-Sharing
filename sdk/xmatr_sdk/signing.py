@@ -117,19 +117,31 @@ def verify_signature(publisher_hex: str, payload: bytes, signature_b64: str) -> 
 def verify_manifest(
     manifest: Mapping[str, Any],
     trusted_publishers: Iterable[str] | None = None,
+    *,
+    trust_any: bool = False,
 ) -> None:
-    """Validate structure, verify the embedded signature, and (optionally)
-    assert the manifest's publisher is in ``trusted_publishers``.
+    """Validate structure, verify the embedded signature, and assert the
+    manifest's publisher is trusted.
 
-    ``trusted_publishers`` defaults to the dev key when ``None``; pass an empty
-    collection to skip the publisher-trust check (signature is still verified).
+    Publisher trust is fail-closed:
+
+    * ``trusted_publishers=None`` (default) trusts the dev publisher key.
+    * a non-empty collection trusts exactly those keys.
+    * an **empty** collection trusts nobody and is rejected — pass
+      ``trust_any=True`` to verify the signature only and skip publisher trust.
     """
     _validate_structure(manifest)
     publisher = manifest["publisher"]
-    if trusted_publishers is not None:
+    if trusted_publishers is None:
+        trusted = {DEV_TEMPLATE_PUBLISHER_KEY}
+    else:
         trusted = set(trusted_publishers)
-        if trusted and publisher not in trusted:
+    if not trust_any:
+        if not trusted:
             raise SignatureError(
-                f"publisher {publisher} is not in the trusted set"
+                "refusing to verify with an empty trusted publisher set "
+                "(fail-closed); pass trust_any=True to verify the signature only"
             )
+        if publisher not in trusted:
+            raise SignatureError(f"publisher {publisher} is not in the trusted set")
     verify_signature(publisher, canonical_payload(manifest), manifest["signature"])
