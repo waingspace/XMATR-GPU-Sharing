@@ -89,10 +89,16 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    let templates = xmatr_templates::TemplateCatalog::from_env_or_default();
+    info!(
+        templates = ?templates.ids(),
+        "template catalog loaded (trusted publishers from XMATR_TEMPLATE_PUBLISHER_KEYS or dev default)"
+    );
     let state = AppState {
         queue: queue.clone(),
         registry: registry.clone(),
         db,
+        templates,
         queue_degraded,
     };
 

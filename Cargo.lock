@@ -3050,6 +3050,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "xmatr-protocol",
+ "xmatr-templates",
 ]
 
 [[package]]
@@ -3092,6 +3093,18 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "x509-parser",
+]
+
+[[package]]
+name = "xmatr-templates"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

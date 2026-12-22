@@ -14,6 +14,8 @@ pub trait TaskQueue: Send + Sync {
     async fn push(&self, task_id: &str) -> Result<()>;
     /// Block until a task id is available, then remove and return it.
     async fn pop(&self) -> Result<String>;
+    /// Non-blocking check that the queue currently holds no tasks.
+    async fn is_empty(&self) -> bool;
     /// Liveness probe for `/health/ready`.
     async fn ready(&self) -> bool;
 }
@@ -71,6 +73,19 @@ impl TaskQueue for RedisTaskQueue {
         Ok(val)
     }
 
+    async fn is_empty(&self) -> bool {
+        let mut con = self.cmd_mgr.clone();
+        let len: i64 = match redis::cmd("LLEN")
+            .arg(&self.key)
+            .query_async(&mut con)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        len == 0
+    }
+
     async fn ready(&self) -> bool {
         let mut con = self.cmd_mgr.clone();
         redis::cmd("PING")
@@ -111,6 +126,10 @@ impl TaskQueue for MemoryTaskQueue {
             }
             self.notify.notified().await;
         }
+    }
+
+    async fn is_empty(&self) -> bool {
+        self.inner.lock().await.is_empty()
     }
 
     async fn ready(&self) -> bool {

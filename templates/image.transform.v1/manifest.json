@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "id": "image.transform.v1",
+  "version": "1.0.0",
+  "name": "Image Transform",
+  "description": "Resize and/or convert an image. Reads an input object from the object store and writes a transformed output object.",
+  "runtime": {
+    "type": "process",
+    "command": [
+      "python3",
+      "-m",
+      "xmatr_templates.image_transform"
+    ]
+  },
+  "inputs": [
+    {
+      "name": "image",
+      "mime_type": "image/*",
+      "required": true
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "mime_type": "image/png",
+      "required": true
+    }
+  ],
+  "params": {
+    "format": {
+      "default": "png",
+      "type": "string"
+    },
+    "height": {
+      "default": 1024,
+      "type": "integer"
+    },
+    "width": {
+      "default": 1024,
+      "type": "integer"
+    }
+  },
+  "publisher": "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae",
+  "created_at": "2026-12-23T00:00:00Z",
+  "signature": "flQUUjXbFXt67ce0nzBh9wNfqFP2LcNm+DWmCEpgiavnWRhqTzNrj/BvGLtMzT+dIYR/+WdwbSv0Ca/lI6GQCQ=="
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "id": "gpu.benchmark.v1",
+  "version": "1.0.0",
+  "name": "GPU Benchmark",
+  "description": "A short GPU workload that reports device throughput. Used to validate a node's GPU execution path end to end.",
+  "runtime": {
+    "type": "process",
+    "command": [
+      "python3",
+      "-m",
+      "xmatr_templates.gpu_benchmark"
+    ]
+  },
+  "inputs": [
+    {
+      "name": "config",
+      "required": false
+    }
+  ],
+  "outputs": [
+    {
+      "name": "report.json",
+      "mime_type": "application/json",
+      "required": true
+    }
+  ],
+  "params": {
+    "duration_seconds": {
+      "default": 10,
+      "type": "integer"
+    },
+    "precision": {
+      "default": "fp32",
+      "type": "string"
+    }
+  },
+  "publisher": "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae",
+  "created_at": "2026-12-23T00:00:00Z",
+  "signature": "patF2vHuuz0lCdlcC1gArHZOE8cGXLiez1I64l7sWHq6HbRtzktFGWZL7vRbS62mwxmnQ3sp/WAPpIzkGF95Ag=="
+}
