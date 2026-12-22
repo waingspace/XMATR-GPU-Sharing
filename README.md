@@ -102,16 +102,43 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+### Testing
+
+`cargo test` runs the full suite. The mTLS node-channel integration tests
+(`tests/mtls.rs`) and revocation regression tests (`tests/node_registration_db.rs`)
+require a real PostgreSQL and are gated on `XMATR_TEST_DATABASE_URL` — they
+auto-skip locally when it is unset (CI provisions a Postgres service). To run
+them locally, point the variable at a throwaway database:
+
+```sh
+XMATR_TEST_DATABASE_URL=postgres://xmatr:xmatr@127.0.0.1:5432/xmatr cargo test
+```
+
 ### Running the control plane locally
 
-The control plane needs PostgreSQL and Redis. A convenience compose file is
-provided for local development:
+For a quick local run, bring up only the data-plane dependencies and run the
+binary directly:
 
 ```sh
 docker compose up -d postgres redis
 ./scripts/gen_certs.sh
 cargo run -p xmatr-control-plane
 ```
+
+For the full P0 stack (control plane + PostgreSQL 16 + Redis 7 + RustFS object
+store) in one command, use the complete compose file:
+
+```sh
+cp .env.example .env            # fill in the REQUIRED values
+./scripts/gen_certs.sh
+docker compose up -d
+docker compose ps
+```
+
+`docker-compose.yml` uses `${VAR:?required}` for every required variable, so
+starting with a missing value fails loudly instead of booting an insecure stack.
+See `RUNBOOK.md` for one-click bring-up, certificates, and the 8-category
+incident runbook.
 
 Then:
 
@@ -120,7 +147,8 @@ curl -s http://127.0.0.1:8090/health
 curl -s http://127.0.0.1:8090/health/ready
 ```
 
-Configuration is read from environment variables (see `xmatr-control-plane/.env.example`).
+Configuration is read from environment variables (see `.env.example` for the
+compose stack and `xmatr-control-plane/.env.example` for the binary).
 
 ### Health and readiness semantics
 
@@ -161,7 +189,7 @@ yet semantically modeled. Known deferrals tracked for later work packages:
 ### Verification status (WP-5)
 
 What is verified locally on `aarch64-apple-darwin` vs. what still requires an
-A2000 Windows node (tracked as DEV-38):
+A2000 Windows node (run on a real Windows node):
 
 | Area | Local (macOS) | A2000 node required |
 | :--- | :--- | :--- |
@@ -169,9 +197,9 @@ A2000 Windows node (tracked as DEV-38):
 | `xmatr-sdk` tests (incl. cross-language manifest verify, `verify_ssl=False` rejected) | pass | — |
 | E2E submit → verify → execute → report (`scripts/e2e_wp5.py`) | pass | — |
 | Template runtime command execution | pass (CPU fallback for `gpu.benchmark.v1`; Pillow transform for `image.transform.v1`) | — |
-| `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (DEV-38) |
-| `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (DEV-38) |
-| Real GPU throughput metrics from `gpu.benchmark.v1` | not available (`gpu_available: false`) | required (DEV-38) |
+| `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (Windows node) |
+| `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (Windows node) |
+| Real GPU throughput metrics from `gpu.benchmark.v1` | not available (`gpu_available: false`) | required (Windows node) |
 
 ## Contributing
 

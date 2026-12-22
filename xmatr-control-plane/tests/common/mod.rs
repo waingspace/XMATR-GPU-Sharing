@@ -1,11 +1,16 @@
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -263,4 +268,78 @@ pub async fn read_message<S: AsyncReadExt + Unpin>(stream: &mut S) -> Message {
         buf.push(byte[0]);
     }
     serde_json::from_slice(&buf).expect("parse message")
+}
+
+// --- shared real-DB test harness --------------------------------------------
+// Used by every test that drives the mTLS node channel: registration now fails
+// closed without a DB (revocation check cannot run), so these tests need a
+// throwaway Postgres. Skipped automatically when XMATR_TEST_DATABASE_URL is
+// unset; each test gets an isolated schema that is dropped on teardown.
+
+pub const MIGRATION_SQL: &str =
+    include_str!("../../../infra/migrations/20261222000000_p0_core_schema.sql");
+
+pub fn test_database_url() -> Option<String> {
+    std::env::var("XMATR_TEST_DATABASE_URL").ok()
+}
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_schema() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("xmatr_test_{nanos}_{seq}")
+}
+
+/// Build a connection URL whose `search_path` points at `schema`, so every
+/// pooled connection lands in the throwaway schema.
+fn url_with_schema(base: &str, schema: &str) -> String {
+    let value = format!("-c search_path={schema}");
+    let encoded = value.replace(' ', "%20").replace('=', "%3D");
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}options={encoded}")
+}
+
+/// A throwaway database: a fresh schema with the core migration applied. Call
+/// `teardown` to drop the schema when done.
+pub struct TestDb {
+    pub pool: Arc<PgPool>,
+    base: PgPool,
+    schema: String,
+}
+
+impl TestDb {
+    pub async fn new(base_url: &str) -> Self {
+        let schema = unique_schema();
+        let base = PgPool::connect(base_url).await.expect("connect base db");
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&base)
+            .await
+            .expect("create test schema");
+        let pool = Arc::new(
+            PgPool::connect(&url_with_schema(base_url, &schema))
+                .await
+                .expect("connect test schema"),
+        );
+        use sqlx::Executor;
+        (&*pool)
+            .execute(MIGRATION_SQL)
+            .await
+            .expect("apply core migration");
+        Self { pool, base, schema }
+    }
+
+    pub async fn teardown(self) {
+        sqlx::query(&format!(
+            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+            self.schema
+        ))
+        .execute(&self.base)
+        .await
+        .expect("drop test schema");
+        self.base.close().await;
+    }
 }

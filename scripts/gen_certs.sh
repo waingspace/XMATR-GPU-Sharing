@@ -5,7 +5,7 @@
 #
 # TODO(WP-6): production node-cert issuance must run through the real CA with
 # CA:FALSE enforced, random 128-bit serials, and the node's ed25519 public key
-# embedded in the cert CN (== node_id, 01 附录 B). This dev script is a stand-in
+# embedded in the cert CN (== node_id). This dev script is a stand-in
 # for local smoke tests only; do not use its CA in production.
 set -euo pipefail
 
@@ -89,6 +89,28 @@ openssl x509 -req -in "$TMP/node.csr" -CA "$OUT/ca.crt" -CAkey "$OUT/ca.key" \
   -set_serial "$(random_serial)" -out "$OUT/node.crt" -days 825 -sha256 \
   -extfile "$TMP/node.cnf" -extensions v3_req
 echo "wrote $OUT/node.key $OUT/node.crt (CN=$NODE_ID)"
+
+# --- permissions ------------------------------------------------------------
+# The api container runs as non-root uid 10001 (see Dockerfile). server.key is
+# bind-mounted into the container, so it must be readable by uid 10001 without
+# being world-readable (never 0644): group 10001 + mode 0640. ca.key and
+# node.key are never mounted into the control plane (compose binds only
+# ca.crt / server.crt / server.key); lock them to 0600.
+#
+# Fail loud on chgrp: a regular Linux user leaves server.key at <caller>:1000
+# 0640, which uid 10001 in the container CANNOT read. Do NOT fall back to 0644.
+if ! chgrp 10001 "$OUT/server.key" 2>/dev/null; then
+  echo "error: cannot assign group 10001 to $OUT/server.key" >&2
+  echo "  The api container runs as uid 10001 and reads the bind-mounted" >&2
+  echo "  server.key at 0640, group 10001. It must NOT be 0644 (world-readable)." >&2
+  echo "  Fix (pick one), then re-run:" >&2
+  echo "    sudo $0" >&2
+  echo "    sudo groupadd -g 10001 xmatr        # Linux" >&2
+  echo "    sudo dscl . -create /Groups/xmatr gid 10001   # macOS" >&2
+  exit 1
+fi
+chmod 0640 "$OUT/server.key"
+chmod 0600 "$OUT/ca.key" "$OUT/node.key"
 
 echo
 echo "done. Configure XMATR_CA_CERT=$OUT/ca.crt XMATR_SERVER_CERT=$OUT/server.crt XMATR_SERVER_KEY=$OUT/server.key"
