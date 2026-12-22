@@ -108,10 +108,13 @@ async fn main() -> Result<()> {
     let tls_config = build_tls(&cfg)?;
 
     let nc_registry = registry.clone();
+    let nc_db = state.db.clone();
     let nc_shutdown = shutdown_tx.subscribe();
     let nc_listener = TcpListener::bind(&cfg.node_channel_addr).await?;
     tokio::spawn(async move {
-        if let Err(e) = node_channel::run(nc_listener, tls_config, nc_registry, nc_shutdown).await {
+        if let Err(e) =
+            node_channel::run(nc_listener, tls_config, nc_registry, nc_db, nc_shutdown).await
+        {
             error!(error = %e, "node channel exited");
         }
     });

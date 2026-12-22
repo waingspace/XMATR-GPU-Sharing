@@ -8,6 +8,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
+use crate::nodes;
 use crate::protocol::{Message, MessageBody, MAX_LINE_BYTES};
 use crate::registry::NodeRegistry;
 use crate::tls::{cert_fingerprint_sha256, PeerCert};
@@ -25,6 +26,7 @@ pub async fn run(
     listener: TcpListener,
     tls_config: Arc<rustls::ServerConfig>,
     registry: NodeRegistry,
+    db: Option<Arc<sqlx::PgPool>>,
     mut shutdown: broadcast::Receiver<()>,
 ) -> Result<()> {
     let bound = listener.local_addr()?;
@@ -45,9 +47,10 @@ pub async fn run(
                 };
                 let acceptor = acceptor.clone();
                 let registry = registry.clone();
+                let db = db.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = handle_connection(stream, acceptor, registry).await {
+                    if let Err(e) = handle_connection(stream, acceptor, registry, db).await {
                         debug!(peer = %peer, error = %e, "node connection ended");
                     }
                 });
@@ -81,6 +84,7 @@ async fn handle_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     registry: NodeRegistry,
+    db: Option<Arc<sqlx::PgPool>>,
 ) -> Result<()> {
     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
         .await
@@ -169,10 +173,12 @@ async fn handle_connection(
     // embedded in node_id.
     if let Err(e) = node_info.verify_signature() {
         warn!(node_id = %node_info.node_id, error = %e, "security: registration rejected (bad signature)");
-        return Err(e);
+        return Err(e.into());
     }
 
     let node_id = node_info.node_id.clone();
+    let cert_not_after = peer.not_after;
+    let reg_snapshot = node_info.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     // B1: registry rejects a different fingerprint hijacking the same node_id.
     let conn_id = registry.register(node_info, tx).await.map_err(|e| {
@@ -180,6 +186,15 @@ async fn handle_connection(
         e
     })?;
     info!(node_id = %node_id, "node registered");
+
+    // Persist the registration to the nodes table (cert binding fields +
+    // cert_not_after). Best-effort: a DB outage must not take down the live
+    // mTLS channel; the in-memory registry still tracks the node.
+    if let Some(pool) = &db {
+        if let Err(e) = nodes::upsert_registration(pool, &reg_snapshot, cert_not_after).await {
+            warn!(node_id = %node_id, error = %e, "failed to persist node registration");
+        }
+    }
 
     let mut writer = w;
     let writer_handle = tokio::spawn(async move {
@@ -205,6 +220,9 @@ async fn handle_connection(
             Ok(m) => match m.body {
                 MessageBody::Heartbeat(hb) => {
                     debug!(node_id = %hb.node_id, "heartbeat");
+                    if let Some(pool) = &db {
+                        let _ = nodes::touch_heartbeat(pool, &hb.node_id, hb.healthy).await;
+                    }
                 }
                 MessageBody::TaskComplete(tc) => {
                     info!(task_id = %tc.task_id, status = %tc.status, "task complete reported");
@@ -219,6 +237,9 @@ async fn handle_connection(
 
     // S8: only mark offline if this connection still owns the entry.
     registry.mark_offline(&node_id, conn_id).await;
+    if let Some(pool) = &db {
+        let _ = nodes::mark_offline(pool, &node_id).await;
+    }
     let _ = writer_handle.await;
     Ok(())
 }

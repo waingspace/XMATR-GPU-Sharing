@@ -27,3 +27,16 @@ impl From<rustls::Error> for Error {
         Error::Tls(value.to_string())
     }
 }
+
+/// Map shared protocol/identity/cert errors into the control-plane error enum
+/// so `?` works on functions from `xmatr-protocol`.
+impl From<xmatr_protocol::error::Error> for Error {
+    fn from(value: xmatr_protocol::error::Error) -> Self {
+        match value {
+            xmatr_protocol::error::Error::Protocol(s) => Error::Protocol(s),
+            xmatr_protocol::error::Error::Tls(s) => Error::Tls(s),
+            xmatr_protocol::error::Error::Serde(s) => Error::Serde(s),
+            xmatr_protocol::error::Error::Io(s) => Error::Io(s),
+        }
+    }
+}

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "XMATR control plane: Task API, Scheduler, and mTLS node channel."
 
+[dependencies.xmatr-protocol]
+path = "../xmatr-protocol"
+
 [[bin]]
 name = "xmatr-control-plane"
 path = "src/main.rs"

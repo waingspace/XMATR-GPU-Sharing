@@ -31,7 +31,7 @@ async fn spawn_channel(
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
     tokio::spawn(async move {
-        let _ = node_channel::run(listener, tls_config, registry, shutdown_rx).await;
+        let _ = node_channel::run(listener, tls_config, registry, None, shutdown_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, shutdown_tx)
