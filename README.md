@@ -104,14 +104,29 @@ cargo fmt --check
 
 ### Running the control plane locally
 
-The control plane needs PostgreSQL and Redis. A convenience compose file is
-provided for local development:
+For a quick local run, bring up only the data-plane dependencies and run the
+binary directly:
 
 ```sh
 docker compose up -d postgres redis
 ./scripts/gen_certs.sh
 cargo run -p xmatr-control-plane
 ```
+
+For the full P0 stack (control plane + PostgreSQL 16 + Redis 7 + MinIO object
+store) in one command, use the complete compose file:
+
+```sh
+cp .env.example .env            # fill in the REQUIRED values
+./scripts/gen_certs.sh
+docker compose up -d
+docker compose ps
+```
+
+`docker-compose.yml` uses `${VAR:?required}` for every required variable, so
+starting with a missing value fails loudly instead of booting an insecure stack.
+See `RUNBOOK.md` for one-click bring-up, certificates, and the 8-category
+incident runbook.
 
 Then:
 
@@ -120,7 +135,8 @@ curl -s http://127.0.0.1:8090/health
 curl -s http://127.0.0.1:8090/health/ready
 ```
 
-Configuration is read from environment variables (see `xmatr-control-plane/.env.example`).
+Configuration is read from environment variables (see `.env.example` for the
+compose stack and `xmatr-control-plane/.env.example` for the binary).
 
 ### Health and readiness semantics
 

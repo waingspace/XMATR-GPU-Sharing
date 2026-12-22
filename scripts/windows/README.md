@@ -132,3 +132,24 @@ a human/operator confirms them.
   256 MB in the harness) as the task; confirm the supervisor terminates it with
   exit code `102`. A pure PowerShell probe cannot allocate GPU memory, so this
   assertion is not automated here.
+
+## WFP rule audit export
+
+`export-wfp-rules.ps1` exports the live XMATR WFP filters for audit. It dumps
+the WFP state with `netsh wfp show state`, extracts every filter in the XMATR
+sublayer (`{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}`), writes `wfp-filters.json`
+and `wfp-filters.csv`, and verifies the policy invariants from `wfp.rs`:
+
+- every XMATR filter has an `FWPM_CONDITION_ALE_USER_ID` scoping condition
+  (never machine-wide, B-WP4-2);
+- every `PERMIT` filter also has `FWPM_CONDITION_IP_REMOTE_ADDRESS` and
+  `FWPM_CONDITION_IP_REMOTE_PORT` (no 0-condition / wildcard permit).
+
+```powershell
+# Elevated. Real-machine execution is tracked in DEV-38.
+.\export-wfp-rules.ps1 -OutDir .\audit
+```
+
+It exits 0 only when no anomaly is found; any missing scoping condition or
+over-broad PERMIT fails the audit with a non-zero exit code. The script is
+read-only — it never adds, deletes, or modifies a filter.
