@@ -14,6 +14,8 @@ pub enum Error {
     Protocol(String),
     #[error("identity: {0}")]
     Identity(String),
+    #[error("policy: {0}")]
+    Policy(String),
 }
 
 impl From<xmatr_protocol::error::Error> for Error {
