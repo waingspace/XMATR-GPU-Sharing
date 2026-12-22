@@ -113,7 +113,7 @@ docker compose up -d postgres redis
 cargo run -p xmatr-control-plane
 ```
 
-For the full P0 stack (control plane + PostgreSQL 16 + Redis 7 + MinIO object
+For the full P0 stack (control plane + PostgreSQL 16 + Redis 7 + RustFS object
 store) in one command, use the complete compose file:
 
 ```sh

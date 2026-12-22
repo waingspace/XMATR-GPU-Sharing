@@ -176,6 +176,31 @@ async fn handle_connection(
         return Err(e.into());
     }
 
+    // B3: an explicitly revoked node (nodes.revoked_at set out-of-band by an
+    // operator) must not be admitted, even with a valid, unexpired cert. Fail
+    // closed: if the revocation check itself errors, reject rather than admit.
+    if let Some(pool) = &db {
+        match nodes::get_revoked_at(pool, &node_info.node_id).await {
+            Ok(Some(revoked_at)) => {
+                warn!(
+                    node_id = %node_info.node_id,
+                    revoked_at = %revoked_at,
+                    "security: registration rejected (node is revoked)"
+                );
+                return Err(Error::Protocol("node is revoked".into()));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    node_id = %node_info.node_id,
+                    error = %e,
+                    "security: revocation check failed; rejecting registration"
+                );
+                return Err(Error::Protocol("revocation check failed".into()));
+            }
+        }
+    }
+
     let node_id = node_info.node_id.clone();
     let cert_not_after = peer.not_after;
     let reg_snapshot = node_info.clone();

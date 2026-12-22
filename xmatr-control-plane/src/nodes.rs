@@ -90,3 +90,17 @@ pub async fn mark_offline(pool: &PgPool, node_id: &str) -> Result<()> {
     .map_err(|e| Error::Db(e.to_string()))?;
     Ok(())
 }
+
+/// Return a node's `revoked_at` timestamp, or `None` if the node is not revoked
+/// or has no row yet. The mTLS channel calls this before admitting a
+/// registration: a non-null `revoked_at` (set out-of-band by an operator) must
+/// reject the node even when its certificate is valid and unexpired.
+pub async fn get_revoked_at(pool: &PgPool, node_id: &str) -> Result<Option<DateTime<Utc>>> {
+    let revoked: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT revoked_at FROM nodes WHERE id = $1")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| Error::Db(e.to_string()))?;
+    Ok(revoked.flatten())
+}

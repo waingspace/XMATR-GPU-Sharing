@@ -1,19 +1,26 @@
+# Build artifacts
 target
 **/target
-.git
-.github
 __pycache__
 *.pyc
 .pytest_cache
-.env
-.env.*
-certs/*.key
-certs/*.pem
-certs/ca.*
-certs/node.*
-certs/server.*
-!certs/.gitkeep
+
+# VCS / CI / local scratch
+.git
+.github
 .DS_Store
 *.swp
 plans
 evidence
+
+# Secrets: never bake key material or env files into the image (S4). Certs are
+# mounted read-only at runtime via ./certs, never copied into the build.
+.env
+.env.*
+*.key
+*.pem
+*.pkcs8
+*.p12
+*.pfx
+certs/*
+!certs/.gitkeep

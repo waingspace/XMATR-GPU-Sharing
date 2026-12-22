@@ -14,11 +14,17 @@
       (filters are scoped to a task SID, never machine-wide);
     * every PERMIT filter also carries FWPM_CONDITION_IP_REMOTE_ADDRESS and
       FWPM_CONDITION_IP_REMOTE_PORT (no 0-condition / wildcard permit);
-    * BLOCK filters carry only the user-id condition.
+    * every BLOCK filter carries ONLY the ALE_USER_ID condition (default-deny is
+      scoped to the task, never machine-wide).
+
+  Field keys emitted by `netsh` may be symbolic names or GUIDs; both are
+  normalized before comparison.
 
   The script runs `netsh wfp show state`, which requires Administrator. It does
-  NOT modify any filter. Real-machine execution on the Windows A2000 node is
-  tracked in DEV-38; this path is not exercised on the macOS dev box.
+  NOT modify any filter. It fails closed: zero XMATR filters (sublayer absent or
+  no active policy) or any invariant violation exits non-zero. Real-machine
+  execution on the Windows node is tracked separately; this path is not
+  exercised on the macOS dev box.
 
 .PARAMETER OutDir
   Directory to write wfp-state.xml, wfp-filters.json, wfp-filters.csv and the
@@ -43,6 +49,24 @@ $ErrorActionPreference = "Stop"
 # Fixed XMATR sublayer GUID (matches XMATR_SUBLAYER_GUID in
 # xmatr-node/src/supervisor/wfp.rs). Filters outside this sublayer are ignored.
 $XmatrSublayer = "{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}"
+
+# Canonical symbolic names -> SDK GUIDs. netsh may emit either form; normalize
+# so the invariant checks never silently pass on a GUID-vs-symbol mismatch.
+$ConditionMap = [ordered]@{
+    "FWPM_CONDITION_ALE_USER_ID"       = "{1F3232CF-D472-4E4B-9445-2855E84238E5}"
+    "FWPM_CONDITION_IP_REMOTE_ADDRESS" = "{B0EE3C35-2674-43C5-AA48-997674137915}"
+    "FWPM_CONDITION_IP_REMOTE_PORT"    = "{C956D824-3270-4834-9435-3270EE368F60}"
+}
+
+function Normalize-FieldKey {
+    param([string]$Key)
+    if ([string]::IsNullOrWhiteSpace($Key)) { return "" }
+    $k = $Key.Trim()
+    foreach ($sym in $ConditionMap.Keys) {
+        if ($k -ieq $sym -or $k -ieq $ConditionMap[$sym]) { return $sym }
+    }
+    return $k.ToUpperInvariant()
+}
 
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -73,35 +97,49 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stateXml)) {
 Write-Host "Parsing WFP state and extracting XMATR sublayer filters ..."
 [xml]$xml = Get-Content -LiteralPath $stateXml -Raw
 
-# netsh wfp state schema: <wfpState><filters><filter>...<subLayerKey>...</subLayerKey>
+# netsh wfp state schema:
+#   <wfpstate><layers><item>...<filters><item>...<subLayerKey>...</subLayerKey>
+#     <filterCondition><item><fieldKey>...</fieldKey>...</item></filterCondition>
+#     <weight><uint32>...</uint32></weight></item></filters></item></layers></wfpstate>
 $xmatr = @()
-foreach ($f in $xml.wfpState.filters.filter) {
-    $slk = [string]$f.subLayerKey
-    if ($slk -ne $XmatrSublayer) { continue }
+foreach ($layer in $xml.wfpstate.layers.item) {
+    foreach ($f in $layer.filters.item) {
+        $slk = [string]$f.subLayerKey
+        if ($slk -ne $XmatrSublayer) { continue }
 
-    $action = [string]$f.action.type
-    $conditions = @()
-    $fieldKeys = @()
-    foreach ($c in $f.filterConditions.condition) {
-        $fk = [string]$c.fieldKey
-        $fieldKeys += $fk
-        $val = ""
-        if ($c.conditionValue.uint16 -ne $null) { $val = [string]$c.conditionValue.uint16 }
-        elseif ($c.conditionValue.uint32 -ne $null) { $val = [string]$c.conditionValue.uint32 }
-        elseif ($c.conditionValue.byteBlob -ne $null) { $val = "<blob>" }
-        elseif ($c.conditionValue.sd -ne $null) { $val = "<security-descriptor>" }
-        $conditions += [pscustomobject]@{ fieldKey = $fk; matchType = [string]$c.matchType; value = $val }
-    }
+        $filterId = [string]$f.filterKey
+        if ([string]::IsNullOrWhiteSpace($filterId)) { $filterId = [string]$f.filterId }
 
-    $xmatr += [pscustomobject]@{
-        filterId = [string]$f.filterId
-        name = [string]$f.displayData.name
-        description = [string]$f.displayData.description
-        action = $action
-        layerKey = [string]$f.layerKey
-        subLayerKey = $slk
-        weight = [string]$f.weight.uint32
-        conditions = $conditions
+        $action = ([string]$f.action.type).ToUpperInvariant()
+        $conditions = @()
+        $fieldKeys = @()
+        foreach ($c in $f.filterCondition.item) {
+            $fk = Normalize-FieldKey ([string]$c.fieldKey)
+            $fieldKeys += $fk
+            $val = ""
+            if ($c.conditionValue.uint16 -ne $null) { $val = [string]$c.conditionValue.uint16 }
+            elseif ($c.conditionValue.uint32 -ne $null) { $val = [string]$c.conditionValue.uint32 }
+            elseif ($c.conditionValue.byteBlob -ne $null) { $val = "<blob>" }
+            elseif ($c.conditionValue.sd -ne $null) { $val = "<security-descriptor>" }
+            $conditions += [pscustomobject]@{ fieldKey = $fk; matchType = [string]$c.matchType; value = $val }
+        }
+
+        $weight = ""
+        if ($f.weight.uint32 -ne $null) { $weight = [string]$f.weight.uint32 }
+        elseif ($f.weight.uint64 -ne $null) { $weight = [string]$f.weight.uint64 }
+        elseif ($f.weight.uint8 -ne $null) { $weight = [string]$f.weight.uint8 }
+
+        $xmatr += [pscustomobject]@{
+            filterId = $filterId
+            name = [string]$f.displayData.name
+            description = [string]$f.displayData.description
+            action = $action
+            layerKey = [string]$f.layerKey
+            subLayerKey = $slk
+            weight = $weight
+            conditions = $conditions
+            conditionFields = $fieldKeys
+        }
     }
 }
 
@@ -109,19 +147,31 @@ foreach ($f in $xml.wfpState.filters.filter) {
 $anomalies = @()
 $permitCount = 0
 $blockCount = 0
+
+# Fail closed: no XMATR filters means the sublayer / policy is absent.
+if ($xmatr.Count -eq 0) {
+    $anomalies += "no XMATR filters found in sublayer $XmatrSublayer (policy not installed?)"
+}
+
 foreach ($f in $xmatr) {
     if ($f.action -eq "FWP_ACTION_PERMIT") { $permitCount++ }
     elseif ($f.action -eq "FWP_ACTION_BLOCK") { $blockCount++ }
 
-    if ($f.conditions.fieldKey -notcontains "FWPM_CONDITION_ALE_USER_ID") {
+    if ($f.conditionFields -notcontains "FWPM_CONDITION_ALE_USER_ID") {
         $anomalies += "filter $($f.filterId) ($($f.name)) is MISSING ALE_USER_ID scoping condition"
     }
     if ($f.action -eq "FWP_ACTION_PERMIT") {
-        if ($f.conditions.fieldKey -notcontains "FWPM_CONDITION_IP_REMOTE_ADDRESS") {
+        if ($f.conditionFields -notcontains "FWPM_CONDITION_IP_REMOTE_ADDRESS") {
             $anomalies += "PERMIT filter $($f.filterId) ($($f.name)) is MISSING IP_REMOTE_ADDRESS (0-condition permit)"
         }
-        if ($f.conditions.fieldKey -notcontains "FWPM_CONDITION_IP_REMOTE_PORT") {
+        if ($f.conditionFields -notcontains "FWPM_CONDITION_IP_REMOTE_PORT") {
             $anomalies += "PERMIT filter $($f.filterId) ($($f.name)) is MISSING IP_REMOTE_PORT (0-condition permit)"
+        }
+    }
+    if ($f.action -eq "FWP_ACTION_BLOCK") {
+        $nonUser = @($f.conditionFields | Where-Object { $_ -ne "FWPM_CONDITION_ALE_USER_ID" })
+        if ($nonUser.Count -ne 0) {
+            $anomalies += "BLOCK filter $($f.filterId) ($($f.name)) carries extra conditions: $($nonUser -join ',') (must be user-id only)"
         }
     }
 }
@@ -136,7 +186,7 @@ $flat = foreach ($f in $xmatr) {
         action = $f.action
         layerKey = $f.layerKey
         weight = $f.weight
-        conditionFields = ($f.conditions.fieldKey -join ";")
+        conditionFields = ($f.conditionFields -join ";")
     }
 }
 $flat | Export-Csv -LiteralPath $filtersCsv -NoTypeInformation -Encoding utf8
@@ -163,7 +213,7 @@ if (-not $KeepStateXml) {
 }
 
 if ($anomalies.Count -gt 0) {
-    Write-Error "WFP audit found $($anomalies.Count) anomalies; see $summaryTxt"
+    Write-Error -Message "WFP audit found $($anomalies.Count) anomalies; see $summaryTxt" -ErrorAction Continue
     exit 1
 }
 Write-Host "OK: no policy anomalies. Artifacts in $OutDir"

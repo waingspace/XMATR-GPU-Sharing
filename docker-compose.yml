@@ -1,4 +1,4 @@
-# XMATR P0 stack: control plane + PostgreSQL 16 + Redis 7 + MinIO (object store).
+# XMATR P0 stack: control plane + PostgreSQL 16 + Redis 7 + RustFS (S3 store).
 #
 # One-click bring-up (after the one-time setup in RUNBOOK.md):
 #   cp .env.example .env   # fill in the required values
@@ -41,23 +41,26 @@ services:
       timeout: 3s
       retries: 12
 
-  # Object store. 9000 is the S3 API (bound to XMATR_API_HOST so nodes/SDK can
-  # reach it); 9001 is the admin console (loopback only — never expose it).
-  # Image is pinned to a release tag, never :latest.
-  minio:
-    image: minio/minio:RELEASE.2024-01-01T16-36-33Z
+  # Object store: RustFS, an S3/MinIO-API-compatible server. The upstream
+  # minio/minio image is no longer pullable (registry access denied), so the
+  # stack pins RustFS by digest (reproducible, never :latest). 9000 is the S3
+  # API (bound to XMATR_API_HOST so nodes/SDK can reach it); 9001 is the admin
+  # console (loopback only — never expose it). Healthcheck is a plain HTTP GET
+  # to the liveness endpoint so it does not depend on a bundled CLI.
+  rustfs:
+    image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?required}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?required}
+      RUSTFS_ROOT_USER: ${S3_ACCESS_KEY:?required}
+      RUSTFS_ROOT_PASSWORD: ${S3_SECRET_KEY:?required}
     volumes:
-      - miniodata:/data
+      - rustfsdata:/data
     ports:
       - "${XMATR_API_HOST:?required}:9000:9000"
       - "127.0.0.1:9001:9001"
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -73,19 +76,22 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      minio:
+      rustfs:
         condition: service_healthy
     environment:
       XMATR_API_ADDR: "0.0.0.0:8090"
       XMATR_NODE_CHANNEL_ADDR: "0.0.0.0:8091"
+      # NOTE (S8): POSTGRES_PASSWORD is interpolated into a PostgreSQL URL here,
+      # so it must not contain URL-reserved characters (@ / : ? # &) unless
+      # percent-encoded — otherwise the DATABASE_URL parses incorrectly.
       DATABASE_URL: "postgres://${XMATR_PG_USER:-xmatr}:${POSTGRES_PASSWORD:?required}@postgres:5432/${XMATR_PG_DB:-xmatr}"
       REDIS_URL: "redis://redis:6379/0"
-      # Object store endpoints. MinIO is provisioned here; control-plane S3
+      # Object store endpoints. RustFS is provisioned here; control-plane S3
       # client wiring lands alongside the deferred SDK object-store methods
       # (WP-6 follow-up). These vars are provided now so the deployment shape
       # is stable; they are not yet consumed by every code path in the P0
       # skeleton.
-      S3_ENDPOINT: "http://minio:9000"
+      S3_ENDPOINT: "http://rustfs:9000"
       S3_PUBLIC_ENDPOINT: "http://${XMATR_API_HOST:?required}:9000"
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?required}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?required}
@@ -95,7 +101,9 @@ services:
       XMATR_SERVER_KEY: "/run/secrets/xmatr/server.key"
       XMATR_REQUIRE_CLIENT_CERT: "true"
       # Trusted template publishers (comma-separated hex ed25519 pubkeys).
-      # Defaults to the public dev key; override in production.
+      # PRODUCTION (S5): you MUST set XMATR_TEMPLATE_PUBLISHER_KEYS in .env to
+      # your own publisher public keys. Leaving it unset falls back to the
+      # public dev key baked into this repo, which trusts dev-signed manifests.
       XMATR_TEMPLATE_PUBLISHER_KEYS: ${XMATR_TEMPLATE_PUBLISHER_KEYS:-d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae}
       XMATR_ALLOW_QUEUE_FALLBACK: ${XMATR_ALLOW_QUEUE_FALLBACK:-false}
       RUST_LOG: ${RUST_LOG:-info}
@@ -104,14 +112,17 @@ services:
       - "${XMATR_NODE_CHANNEL_PORT:-8091}:8091"
     volumes:
       - ./certs:/run/secrets/xmatr:ro
+    # S2: probe /health/ready (queue + db), not the liveness-only /health, so a
+    # failed migration or an unavailable dependency makes the container
+    # unhealthy and fails `docker compose up` readiness loudly.
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8090/health"]
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8090/health/ready"]
       interval: 10s
       timeout: 3s
-      retries: 6
-      start_period: 10s
+      retries: 8
+      start_period: 20s
 
 volumes:
   pgdata:
   redisdata:
-  miniodata:
+  rustfsdata:

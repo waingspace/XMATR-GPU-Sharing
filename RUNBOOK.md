@@ -1,8 +1,11 @@
 # XMATR Operations Runbook (P0)
 
 Operational guidance for the XMATR control-plane stack shipped in this repo
-(`docker-compose.yml`: control plane + PostgreSQL 16 + Redis 7 + MinIO). This is
-a public-facing runbook for operators of the open-source stack; it contains no
+(`docker-compose.yml`: control plane + PostgreSQL 16 + Redis 7 + RustFS). RustFS
+is the S3-compatible object store; PostgreSQL and Redis are the state stores.
+All three are third-party components operated as external services — bring your
+own backing volumes, backups, and upgrade policy for them. This is a
+public-facing runbook for operators of the open-source stack; it contains no
 internal platform parameters.
 
 ## One-click bring-up
@@ -19,8 +22,20 @@ curl -s http://127.0.0.1:8090/health
 `docker-compose.yml` uses `${VAR:?required}` for every required variable, so
 starting with a missing value fails loudly at interpolation time rather than
 silently booting an insecure stack. PostgreSQL (5432) and Redis (6379) bind to
-`127.0.0.1` only; the MinIO console (9001) binds to `127.0.0.1` only; the MinIO
+`127.0.0.1` only; the RustFS console (9001) binds to `127.0.0.1` only; the RustFS
 S3 API (9000) binds to `XMATR_API_HOST`.
+
+### Production notes
+
+- **`POSTGRES_PASSWORD` is interpolated into a PostgreSQL URL** (S8). Avoid
+  URL-reserved characters (`@` `:` `/` `?` `#` `&`) in the password, or
+  percent-encode them — otherwise `DATABASE_URL` parses incorrectly and the
+  control plane fails to connect.
+- **Override the dev template publisher key** (S5). When
+  `XMATR_TEMPLATE_PUBLISHER_KEYS` is unset, the control plane trusts only the
+  public dev key committed in this repo. In production set it to your own
+  publisher public keys in `.env`; leaving the default trusts dev-signed
+  manifests.
 
 ### Certificates
 
@@ -30,10 +45,10 @@ secrets (gitignored) and never committed. For production, issue the server
 certificate from your real CA and place it at the same paths.
 
 > Node client-cert issuance with a full-length node_id CN exceeds the X.520
-> 64-char ub-common-name limit that the `openssl` CLI enforces. This is tracked
-> in DEV-34; the production node-cert signing flow (WP-6 follow-up) issues certs
-> programmatically without that CLI limit. `gen_certs.sh`'s sample node cert
-> uses a short placeholder CN and is for local smoke tests only.
+> 64-char ub-common-name limit that the `openssl` CLI enforces. The production
+> node-cert signing flow issues certs programmatically without that CLI limit;
+> `gen_certs.sh`'s sample node cert uses a short placeholder CN and is for local
+> smoke tests only.
 
 ### WFP rule audit (Windows nodes)
 
@@ -47,10 +62,12 @@ scripts/windows/export-wfp-rules.ps1 -OutDir .\audit
 
 It dumps the WFP state, extracts every filter in the XMATR sublayer
 (`{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}`), writes `wfp-filters.json` and
-`wfp-filters.csv`, and reports the audit summary (filter counts, any filter
-missing the mandatory `ALE_USER_ID` scoping condition, or a PERMIT lacking
-remote address/port). Real-machine audit execution is tracked in DEV-38; this
-export path is not exercised on the macOS dev box.
+`wfp-filters.csv`, and reports the audit summary: filter counts, any filter
+missing the mandatory `ALE_USER_ID` scoping condition, a PERMIT lacking remote
+address/port, or a BLOCK carrying conditions beyond the user-id. It fails
+closed — zero XMATR filters or any invariant violation exits non-zero. Real
+machines run this from an elevated shell; the export path is not exercised on
+the macOS dev box.
 
 ---
 
@@ -78,16 +95,17 @@ technical playbook.
 
 ### 2. 对象存储 / 数据库故障 (Object store / database failure)
 
-- **判定**: `/health/ready` reports `db: false`; task result writes fail; MinIO
-  healthcheck fails or `mc ready local` errors; Postgres logs show connection
-  errors or a full disk.
+- **判定**: `/health/ready` reports `db: false`; task result writes fail; the
+  RustFS healthcheck (`GET /minio/health/live` on 9000) fails; Postgres logs
+  show connection errors or a full disk.
 - **止血**: stop accepting new submissions if persistence is down (set the front
   proxy to drain); do **not** enable `XMATR_ALLOW_QUEUE_FALLBACK=true` in
   production — it masks the outage with a non-durable queue.
 - **恢复**: restart the failed service: `docker compose restart postgres` /
-  `minio`. For Postgres, verify the data volume (`pgdata`) has free space and
-  run `docker compose exec postgres pg_isready`. For MinIO, check the
-  `miniodata` volume and credentials; recreate buckets if needed.
+  `rustfs`. For Postgres, verify the data volume (`pgdata`) has free space and
+  run `docker compose exec postgres pg_isready`. For RustFS, check the
+  `rustfsdata` volume and the `S3_ACCESS_KEY`/`S3_SECRET_KEY` credentials;
+  recreate buckets if needed.
 - **验证**: `/health/ready` shows `db: true`; a round-trip write/read to the
   object store succeeds; queued tasks drain and complete.
 - **复盘**: check disk capacity planning and backup cadence; verify the S3
@@ -113,9 +131,11 @@ technical playbook.
   host presenting a valid cert).
 - **止血**: immediately distrust the leaked key. For the server cert, rotate
   `certs/server.{crt,key}` and restart `api`. For node certs, revoke the leaked
-  node's cert (set `revoked_at`) so 8091 rejects it. If the **CA** is leaked,
-  rotate the CA: issue a new CA, re-issue all node and server certs, and update
-  `XMATR_CA_CERT` everywhere.
+  node by setting `nodes.revoked_at` for its row; the mTLS channel checks
+  `revoked_at` before admitting a registration, so 8091 rejects the revoked
+  node's (re)registration even though its certificate is otherwise valid. If the
+  **CA** is leaked, rotate the CA: issue a new CA, re-issue all node and server
+  certs, and update `XMATR_CA_CERT` everywhere.
 - **恢复**: redeploy the new certs to all nodes and the control plane; confirm
   only holders of new certs can connect.
 - **验证**: 8091 rejects connections presenting the old cert; the leaked key no
@@ -179,8 +199,8 @@ technical playbook.
 - **止血**: do not delete older backups; free space if the failure is a full
   disk; retry the backup once manually.
 - **恢复**: run a fresh backup:
-  `docker compose exec -T postgres pg_dump -U xmatr xmatr > backup-$(date +%F).sql`
-  and snapshot the MinIO `miniodata` volume / bucket contents. Verify the
+  `docker compose exec -T postgres pg_dump -U "${XMATR_PG_USER:-xmatr}" "${XMATR_PG_DB:-xmatr}" > backup-$(date +%F).sql`
+  and snapshot the RustFS `rustfsdata` volume / bucket contents. Verify the
   artifact restores into a throwaway instance.
 - **验证**: restore the backup into a fresh container and confirm a task read
   succeeds; checksum the backup artifact; record the recovery-point objective.

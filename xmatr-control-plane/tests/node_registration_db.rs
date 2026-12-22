@@ -312,3 +312,66 @@ async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
 
     db.teardown().await;
 }
+
+/// B3: a node whose `nodes.revoked_at` was set by an operator must be rejected on
+/// re-registration (valid cert notwithstanding), and the rejection must not reset
+/// `revoked_at` or flip the node back online. Real-DB only (skipped without
+/// XMATR_TEST_DATABASE_URL).
+#[tokio::test]
+async fn revoked_node_is_rejected_on_reregistration() {
+    let Some(base_url) = test_database_url() else {
+        eprintln!("XMATR_TEST_DATABASE_URL not set; skipping revoked-node DB test");
+        return;
+    };
+    let db = TestDb::new(&base_url).await;
+    let pool = db.pool.clone();
+
+    let certs = make_certs();
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+
+    // 1. Register normally -> row exists, revoked_at NULL, online.
+    let mut stream = connect_mtls(addr, client_cfg.clone()).await;
+    write_message(&mut stream, &register_message(&certs)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream)).await;
+    let row = wait_for_row(&pool, &certs.identity.node_id).await;
+    assert!(row.revoked_at.is_none(), "fresh node must not be revoked");
+    assert_eq!(row.health_status, "online");
+
+    // 2. Operator revokes the node out-of-band.
+    sqlx::query("UPDATE nodes SET revoked_at = now() WHERE id = $1")
+        .bind(&certs.identity.node_id)
+        .execute(&*pool)
+        .await
+        .expect("revoke node");
+
+    // 3. Reconnect and re-register -> must be rejected (server drops the conn).
+    let mut stream2 = connect_mtls(addr, client_cfg).await;
+    write_message(&mut stream2, &register_message(&certs)).await;
+    use tokio::io::AsyncReadExt;
+    let mut one = [0u8; 1];
+    let read_res = tokio::time::timeout(Duration::from_millis(800), stream2.read(&mut one)).await;
+    let dropped = matches!(read_res, Ok(Ok(0))) || read_res.is_err();
+    assert!(
+        dropped,
+        "revoked node re-registration must be rejected (connection dropped), got {read_res:?}"
+    );
+
+    // 4. The rejected attempt must not reset revoked_at.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = fetch_row(&pool, &certs.identity.node_id)
+        .await
+        .expect("node row must persist");
+    assert!(
+        after.revoked_at.is_some(),
+        "revoked_at must remain set after a rejected re-registration"
+    );
+
+    db.teardown().await;
+}
