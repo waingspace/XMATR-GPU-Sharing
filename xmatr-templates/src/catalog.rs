@@ -51,7 +51,7 @@ impl TemplateCatalog {
         let mut manifests = Vec::new();
         for src in [GPU_BENCHMARK_MANIFEST, IMAGE_TRANSFORM_MANIFEST] {
             if let Ok(m) = TemplateManifest::parse(src) {
-                if trusted.contains(&m.publisher) && m.verify_signature().is_ok() {
+                if trusted.contains(m.publisher()) && m.verify_signature().is_ok() {
                     manifests.push(m);
                 }
             }
@@ -62,8 +62,8 @@ impl TemplateCatalog {
     /// Return the manifest for `id` only if it is present, its signature
     /// verifies, and its publisher is trusted.
     pub fn get(&self, id: &str) -> Option<&TemplateManifest> {
-        let m = self.manifests.iter().find(|m| m.id == id)?;
-        if !self.trusted.contains(&m.publisher) {
+        let m = self.manifests.iter().find(|m| m.template_id() == id)?;
+        if !self.trusted.contains(m.publisher()) {
             return None;
         }
         m.verify_signature().ok()?;
@@ -78,13 +78,13 @@ impl TemplateCatalog {
 
     /// All accepted template ids (for listing / diagnostics).
     pub fn ids(&self) -> Vec<&str> {
-        self.manifests.iter().map(|m| m.id.as_str()).collect()
+        self.manifests.iter().map(|m| m.template_id()).collect()
     }
 
     /// Parse and verify a single manifest against this catalog's trusted set,
     /// without adding it to the embedded catalog. Used by the `verify` CLI.
     pub fn verify_standalone(&self, manifest: &TemplateManifest) -> Result<bool> {
-        if !self.trusted.contains(&manifest.publisher) {
+        if !self.trusted.contains(manifest.publisher()) {
             return Ok(false);
         }
         Ok(manifest.verify_signature().is_ok())
@@ -97,21 +97,26 @@ mod tests {
     use crate::sign::{self, TemplateSigningKey};
 
     fn signed_manifest(id: &str, key: &TemplateSigningKey) -> TemplateManifest {
-        let mut m = TemplateManifest {
-            schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION.to_string(),
-            id: id.to_string(),
-            version: "1.0.0".to_string(),
-            name: id.to_string(),
-            description: String::new(),
-            runtime: Default::default(),
-            inputs: vec![],
-            outputs: vec![],
-            params: serde_json::json!({}),
-            image_digest: None,
-            publisher: String::new(),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-            signature: None,
-        };
+        let doc = serde_json::json!({
+            "template_id": id,
+            "version": "1.0.0",
+            "semver": "MAJOR.MINOR.PATCH",
+            "author": "XMATR Official",
+            "image": {"runtime": "python", "runtime_version": "3.11", "entrypoint": "main.py"},
+            "supported_hardware": {"min_cuda_version": "12.0", "required_vram_mb": 512, "fallback_cpu": true},
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": {"type": "object", "required": []},
+            "resource_limits": {"max_duration_seconds": 60},
+            "network_policy": {"outbound": "DENY_ALL"},
+            "execution": {"can_cancel": false, "can_retry": true, "is_idempotent": true, "can_checkpoint": false, "can_shard": false, "cleanup_on_finish": []},
+            "verification": {"strategy": "SCHEMA_ONLY", "rules": []},
+            "data_classification": "PUBLIC",
+            "result_retention_days": 30,
+            "license": "Apache-2.0",
+            "publisher": "00".repeat(32),
+            "created_at": "2026-01-01T00:00:00Z",
+        });
+        let mut m = TemplateManifest::from_value(doc).unwrap();
         m.sign(key);
         m
     }

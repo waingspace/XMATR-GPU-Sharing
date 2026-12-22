@@ -34,6 +34,28 @@ DEV_TEMPLATE_PUBLISHER_KEY = (
     "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae"
 )
 
+#: Top-level fields every manifest must declare (07 附录 A + 17 §1). Mirrors
+#: ``REQUIRED_FIELDS`` in the Rust crate so the two validators agree.
+REQUIRED_FIELDS = (
+    "template_id",
+    "version",
+    "semver",
+    "author",
+    "image",
+    "supported_hardware",
+    "input_schema",
+    "output_schema",
+    "resource_limits",
+    "network_policy",
+    "execution",
+    "verification",
+    "data_classification",
+    "result_retention_days",
+    "license",
+    "publisher",
+    "created_at",
+)
+
 
 def canonical_payload(manifest: Mapping[str, Any]) -> bytes:
     """Return the exact bytes that were signed.
@@ -49,10 +71,14 @@ def canonical_payload(manifest: Mapping[str, Any]) -> bytes:
 
 
 def _validate_structure(manifest: Mapping[str, Any]) -> None:
-    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+    for field in REQUIRED_FIELDS:
+        if field not in manifest:
+            raise ManifestError(f"manifest missing required field: {field}")
+    # schema_version is optional (07 examples omit it); when present it must match.
+    sv = manifest.get("schema_version")
+    if sv is not None and sv != MANIFEST_SCHEMA_VERSION:
         raise ManifestError(
-            f"unsupported schema_version {manifest.get('schema_version')!r} "
-            f"(expected {MANIFEST_SCHEMA_VERSION})"
+            f"unsupported schema_version {sv!r} (expected {MANIFEST_SCHEMA_VERSION})"
         )
     publisher = manifest.get("publisher")
     if not isinstance(publisher, str) or len(publisher) != 64:

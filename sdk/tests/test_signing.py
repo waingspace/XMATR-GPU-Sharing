@@ -11,6 +11,7 @@ import pytest
 
 from xmatr_sdk import (
     DEV_TEMPLATE_PUBLISHER_KEY,
+    ManifestError,
     SignatureError,
     canonical_payload,
     verify_manifest,
@@ -72,3 +73,51 @@ def test_canonical_payload_excludes_signature():
     payload = canonical_payload({"id": "x", "signature": "abc"})
     assert b"signature" not in payload
     assert json.loads(payload) == {"id": "x"}
+
+
+# --- 07/17 schema alignment regressions -------------------------------------
+
+# Internal recompute parameters (reputation thresholds, rates, cost bearing)
+# live in the private `replication` block and must never ship in a public
+# manifest (07 appendix A + squad boundary rule).
+INTERNAL_PARAM_TOKENS = ("replication", "min_reputation", "cost_bearer", "on_mismatch")
+
+
+@pytest.mark.parametrize("name", ["gpu.benchmark.v1", "image.transform.v1"])
+def test_public_manifests_omit_replication_and_internal_params(name):
+    raw = (TEMPLATES_DIR / name / "manifest.json").read_text(encoding="utf-8")
+    for token in INTERNAL_PARAM_TOKENS:
+        assert token not in raw, f"{name} leaks internal param token: {token}"
+
+
+@pytest.mark.parametrize("name", ["gpu.benchmark.v1", "image.transform.v1"])
+def test_manifest_uses_template_id_not_id(name):
+    m = _load_manifest(name)
+    assert "template_id" in m
+    assert "id" not in m
+
+
+def test_verify_rejects_missing_required_07_field():
+    m = _load_manifest("gpu.benchmark.v1")
+    bad = copy.deepcopy(m)
+    del bad["resource_limits"]
+    with pytest.raises(ManifestError):
+        verify_manifest(bad)
+
+
+def test_verify_accepts_missing_optional_schema_version():
+    # 07 examples omit schema_version; the verifier must not require it.
+    m = _load_manifest("gpu.benchmark.v1")
+    no_sv = copy.deepcopy(m)
+    no_sv.pop("schema_version", None)
+    # signature still verifies (schema_version was part of the signed payload,
+    # so removing it invalidates the signature — but structure validation must
+    # pass first; re-sign is not the point here, only that the field is optional
+    # in the structural check). Confirm structural acceptance by checking the
+    # failure (if any) is a SignatureError, not a ManifestError about the field.
+    try:
+        verify_manifest(no_sv)
+    except SignatureError:
+        pass  # expected: tampered payload
+    except ManifestError as exc:
+        pytest.fail(f"schema_version should be optional, got: {exc}")

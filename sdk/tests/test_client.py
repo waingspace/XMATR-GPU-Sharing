@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from xmatr_sdk import TlsConfigError, XmatrClient
+from xmatr_sdk import TlsConfigError, XMATRClient, XmatrClient, TaskRequest
 
 REPO_ROOT = __import__("pathlib").Path(__file__).resolve().parents[2]
 
@@ -46,4 +46,40 @@ def test_from_env_defaults(monkeypatch):
     monkeypatch.delenv("XMATR_CA_BUNDLE", raising=False)
     client = XmatrClient.from_env()
     assert client.base_url == "http://127.0.0.1:8090"
+    client.close()
+
+
+# --- 07 appendix B naming regressions --------------------------------------
+
+def test_xmatr_client_alias_is_same_class():
+    assert XMATRClient is XmatrClient
+    client = XMATRClient(api_url="https://api.example.com", api_key="k")
+    assert client.base_url == "https://api.example.com"
+    assert client.api_key == "k"
+    client.close()
+
+
+def test_requires_url():
+    with pytest.raises(TlsConfigError):
+        XmatrClient()
+
+
+def test_task_request_serializes_to_submit_payload():
+    req = TaskRequest(
+        template_id="gpu.benchmark.v1",
+        params={"duration_seconds": 1},
+        idempotency_key="abc",
+        result_retention_days=30,
+    )
+    assert req.template_id == "gpu.benchmark.v1"
+    assert req.params == {"duration_seconds": 1}
+    assert req.idempotency_key == "abc"
+    assert req.result_retention_days == 30
+
+
+@pytest.mark.parametrize("method", ["upload_file", "wait_for_completion", "download_result"])
+def test_object_store_methods_are_deferred(method):
+    client = XmatrClient("https://api.example.com")
+    with pytest.raises(NotImplementedError):
+        getattr(client, method)()
     client.close()

@@ -10,5 +10,5 @@ pub mod sign;
 
 pub use catalog::{TemplateCatalog, DEV_TEMPLATE_PUBLISHER_KEY};
 pub use error::{Error, Result};
-pub use manifest::{IODescriptor, RuntimeSpec, TemplateManifest, MANIFEST_SCHEMA_VERSION};
+pub use manifest::{TemplateManifest, MANIFEST_SCHEMA_VERSION};
 pub use sign::{generate_keypair, verify_signature, TemplateSigningKey};

@@ -67,8 +67,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     let src = std::fs::read_to_string(&path).map_err(|e| format!("read manifest: {e}"))?;
     let mut m = TemplateManifest::parse(&src).map_err(|e| e.to_string())?;
     m.sign(&key);
-    let pretty = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
-    std::fs::write(&path, pretty + "\n").map_err(|e| format!("write manifest: {e}"))?;
+    std::fs::write(&path, m.to_json() + "\n").map_err(|e| format!("write manifest: {e}"))?;
     eprintln!("signed {} with publisher {}", path, key.public_hex());
     Ok(())
 }
@@ -87,12 +86,15 @@ fn cmd_verify(args: &[String]) -> Result<bool, String> {
     }
     if !trusted.is_empty() {
         let set: HashSet<String> = trusted.into_iter().collect();
-        if !set.contains(&m.publisher) {
-            eprintln!("signature OK but publisher {} is not trusted", m.publisher);
+        if !set.contains(m.publisher()) {
+            eprintln!(
+                "signature OK but publisher {} is not trusted",
+                m.publisher()
+            );
             return Ok(false);
         }
     }
-    eprintln!("signature OK (publisher {})", m.publisher);
+    eprintln!("signature OK (publisher {})", m.publisher());
     Ok(true)
 }
 

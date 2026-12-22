@@ -37,6 +37,34 @@ export XMATR_CA_BUNDLE=/etc/xmatr/ca.pem
 client = XmatrClient.from_env()
 ```
 
+### 07 appendix B style: `XMATRClient` + `TaskRequest`
+
+`XMATRClient` is an alias of `XmatrClient` matching the 07 example spelling, and
+`TaskRequest` carries the full submission payload:
+
+```python
+from xmatr_sdk import XMATRClient, TaskRequest
+
+client = XMATRClient(
+    api_url="https://api.example.com",
+    api_key="user-api-key",
+    verify_ssl=True,
+    ca_bundle="./ca.crt",
+)
+task = client.submit_task(TaskRequest(
+    template_id="image.transform.v1",
+    params={"format": "png"},
+    idempotency_key="my-task-001",
+))
+```
+
+### Deferred to WP-6
+
+`upload_file`, `wait_for_completion`, and `download_result` depend on the object
+store (presigned URLs) and the task-status read API, which land in WP-6. They are
+present on the client but raise `NotImplementedError` until then; the 07 appendix
+B call chain is otherwise implemented above.
+
 ## TLS policy — verification is mandatory
 
 The SDK **never** disables TLS certificate verification. Passing

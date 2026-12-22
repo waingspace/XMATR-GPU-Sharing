@@ -8,7 +8,7 @@ Public API:
 * :data:`DEV_TEMPLATE_PUBLISHER_KEY` — the P0 dev publisher public key.
 """
 
-from .client import XmatrClient
+from .client import XMATRClient, XmatrClient, TaskRequest
 from .errors import ApiError, ManifestError, SignatureError, TlsConfigError, XmatrError
 from .signing import (
     DEV_TEMPLATE_PUBLISHER_KEY,
@@ -20,6 +20,8 @@ from .signing import (
 
 __all__ = [
     "XmatrClient",
+    "XMATRClient",
+    "TaskRequest",
     "XmatrError",
     "TlsConfigError",
     "ApiError",
