@@ -23,3 +23,7 @@ jobs:
         run: cargo build --all-targets
       - name: test
         run: cargo test
+      - name: install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: audit
+        run: cargo audit

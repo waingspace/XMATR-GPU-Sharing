@@ -1,0 +1,224 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, Semaphore};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use crate::error::{Error, Result};
+use crate::protocol::{Message, MessageBody, MAX_LINE_BYTES};
+use crate::registry::NodeRegistry;
+use crate::tls::{cert_fingerprint_sha256, PeerCert};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent mTLS connections the node channel accepts (S11).
+const MAX_CONNECTIONS: usize = 1024;
+
+/// Run the mTLS node channel on a pre-bound listener. Each accepted connection
+/// must complete a TLS handshake presenting a client certificate chained to
+/// the configured CA; the first line must be a `NODE_REGISTER` that passes the
+/// full identity-binding checks (B1).
+pub async fn run(
+    listener: TcpListener,
+    tls_config: Arc<rustls::ServerConfig>,
+    registry: NodeRegistry,
+    mut shutdown: broadcast::Receiver<()>,
+) -> Result<()> {
+    let bound = listener.local_addr()?;
+    let acceptor = TlsAcceptor::from(tls_config);
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    info!(addr = %bound, "node channel (mTLS) listening");
+    loop {
+        tokio::select! {
+            _ = shutdown.recv() => break,
+            accept = listener.accept() => {
+                let (stream, peer) = accept?;
+                let permit = match conn_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        warn!(peer = %peer, "connection limit reached; dropping peer");
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = handle_connection(stream, acceptor, registry).await {
+                        debug!(peer = %peer, error = %e, "node connection ended");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+) -> Result<usize> {
+    buf.clear();
+    let mut taken = (&mut *reader).take(MAX_LINE_BYTES as u64);
+    let n = tokio::time::timeout(READ_TIMEOUT, taken.read_line(buf))
+        .await
+        .map_err(|_| Error::Protocol("node channel read timed out".into()))??;
+    if n == 0 {
+        return Ok(0);
+    }
+    if !buf.ends_with('\n') {
+        return Err(Error::Protocol(
+            "node channel line too long or truncated".into(),
+        ));
+    }
+    Ok(n)
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    registry: NodeRegistry,
+) -> Result<()> {
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .map_err(|_| Error::Tls("mTLS handshake timed out".into()))??;
+
+    let (peer_cert_der, peer_fp) = {
+        let (_, conn) = tls.get_ref();
+        let certs = conn
+            .peer_certificates()
+            .ok_or_else(|| Error::Protocol("no peer certificate on mTLS connection".into()))?;
+        (
+            certs[0].as_ref().to_vec(),
+            cert_fingerprint_sha256(certs[0].as_ref()),
+        )
+    };
+    let peer = PeerCert::from_der(&peer_cert_der)?;
+
+    let (r, w) = tokio::io::split(tls);
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+
+    read_line_capped(&mut reader, &mut line).await?;
+    let msg: Message = serde_json::from_str(line.trim())?;
+    msg.check_protocol_version().map_err(|e| {
+        warn!(error = %e, "security: registration rejected (protocol version)");
+        e
+    })?;
+    let node_info = match msg.body {
+        MessageBody::NodeRegister(reg) => *reg,
+        other => {
+            return Err(Error::Protocol(format!(
+                "expected NODE_REGISTER, got {:?}",
+                other
+            )));
+        }
+    };
+
+    // ---- B1: identity binding checks (01 附录 B, 08 注册校验) ----
+    // S14: require explicit clientAuth EKU (rustls treats it as required-if-present).
+    if !peer.client_auth {
+        warn!(
+            node_id = %node_info.node_id,
+            "security: registration rejected (cert missing clientAuth EKU)"
+        );
+        return Err(Error::Protocol(
+            "peer certificate does not include clientAuth EKU".into(),
+        ));
+    }
+    // ② CN == node_id: binds the CA-signed certificate to the node identity.
+    match peer.common_name.as_deref() {
+        Some(cn) if cn == node_info.node_id => {}
+        _ => {
+            warn!(
+                declared = %node_info.node_id,
+                cert_cn = ?peer.common_name,
+                "security: registration rejected (cert CN != node_id)"
+            );
+            return Err(Error::Protocol(
+                "peer certificate CN does not match node_id".into(),
+            ));
+        }
+    }
+    // ① declared fingerprint must match the peer cert re-derived SHA-256.
+    if node_info.cert_fingerprint != peer_fp {
+        warn!(
+            node_id = %node_info.node_id,
+            "security: registration rejected (cert fingerprint mismatch)"
+        );
+        return Err(Error::Protocol(format!(
+            "cert fingerprint mismatch: peer={peer_fp} payload={}",
+            node_info.cert_fingerprint
+        )));
+    }
+    // ③ declared serial must match the peer cert serial.
+    if node_info.cert_serial.to_lowercase() != peer.serial_hex.to_lowercase() {
+        warn!(
+            node_id = %node_info.node_id,
+            "security: registration rejected (cert serial mismatch)"
+        );
+        return Err(Error::Protocol(format!(
+            "cert serial mismatch: peer={} payload={}",
+            peer.serial_hex, node_info.cert_serial
+        )));
+    }
+    // ② signature over the payload must verify with the ed25519 public key
+    // embedded in node_id.
+    if let Err(e) = node_info.verify_signature() {
+        warn!(node_id = %node_info.node_id, error = %e, "security: registration rejected (bad signature)");
+        return Err(e);
+    }
+
+    let node_id = node_info.node_id.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    // B1: registry rejects a different fingerprint hijacking the same node_id.
+    let conn_id = registry.register(node_info, tx).await.map_err(|e| {
+        warn!(node_id = %node_id, error = %e, "security: registration rejected");
+        e
+    })?;
+    info!(node_id = %node_id, "node registered");
+
+    let mut writer = w;
+    let writer_handle = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let mut s = match serde_json::to_string(&msg) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            s.push('\n');
+            if writer.write_all(s.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    loop {
+        let n = read_line_capped(&mut reader, &mut line).await?;
+        if n == 0 {
+            break;
+        }
+        match serde_json::from_str::<Message>(line.trim()) {
+            Ok(m) => match m.body {
+                MessageBody::Heartbeat(hb) => {
+                    debug!(node_id = %hb.node_id, "heartbeat");
+                }
+                MessageBody::TaskComplete(tc) => {
+                    info!(task_id = %tc.task_id, status = %tc.status, "task complete reported");
+                }
+                other => {
+                    debug!(?other, "ignored inbound message");
+                }
+            },
+            Err(e) => warn!(error = %e, "malformed message from node"),
+        }
+    }
+
+    // S8: only mark offline if this connection still owns the entry.
+    registry.mark_offline(&node_id, conn_id).await;
+    let _ = writer_handle.await;
+    Ok(())
+}
