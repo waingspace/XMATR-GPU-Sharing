@@ -10,6 +10,9 @@ description = "XMATR control plane: Task API, Scheduler, and mTLS node channel."
 [dependencies.xmatr-protocol]
 path = "../xmatr-protocol"
 
+[dependencies.xmatr-templates]
+path = "../xmatr-templates"
+
 [[bin]]
 name = "xmatr-control-plane"
 path = "src/main.rs"
@@ -41,3 +44,4 @@ x509-parser = "0.16"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
+xmatr-templates = { path = "../xmatr-templates" }

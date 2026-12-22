@@ -10,6 +10,7 @@
 *.pem
 *.p12
 *.pfx
+*.pkcs8
 /certs/*.key
 /certs/*.pem
 /certs/ca.*
@@ -22,3 +23,12 @@
 .idea/
 .vscode/
 *.swp
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+build/
+dist/

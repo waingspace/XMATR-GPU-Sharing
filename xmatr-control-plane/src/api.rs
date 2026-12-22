@@ -70,9 +70,27 @@ struct SubmitTaskResp {
 }
 
 async fn submit_task(State(s): State<AppState>, Json(req): Json<SubmitTaskReq>) -> Response {
-    // TODO(WP-5): validate `template_id` against the template catalog and
-    // return 400 `TASK_TEMPLATE_NOT_FOUND` per 08 error codes (S4).
-    let _ = req.template_id;
+    // WP-5: validate `template_id` against the signed template catalog. The
+    // catalog only resolves a manifest whose signature verifies AND whose
+    // publisher is trusted, so an unknown/tampered/untrusted template is
+    // rejected with 400 `TASK_TEMPLATE_NOT_FOUND` (08 error codes, S4).
+    let template_id = match req.template_id.as_deref() {
+        Some(id) if !id.is_empty() => id,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "TASK_TEMPLATE_REQUIRED" })),
+            )
+                .into_response();
+        }
+    };
+    if !s.templates.contains(template_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "TASK_TEMPLATE_NOT_FOUND" })),
+        )
+            .into_response();
+    }
     let _ = req.params;
     let task_id = uuid::Uuid::new_v4().to_string();
     match s.queue.push(&task_id).await {

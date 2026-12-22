@@ -1,0 +1,19 @@
+[package]
+name = "xmatr-templates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Signed task-template manifests: schema, ed25519 sign/verify, and the catalog the control plane validates submissions against."
+
+[[bin]]
+name = "xmatr-template"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+ring = "0.17"
+base64 = "0.22"
+hex = "0.4"
+thiserror = "2"

@@ -25,6 +25,7 @@ fn state() -> AppState {
         queue,
         registry: NodeRegistry::new(),
         db: None,
+        templates: xmatr_templates::TemplateCatalog::from_env_or_default(),
         queue_degraded: false,
     }
 }
@@ -58,6 +59,42 @@ async fn submit_task_is_queued() {
     // The task id the API enqueued must be what the scheduler would pop.
     let popped = queue.pop().await.unwrap();
     assert_eq!(popped, task_id);
+}
+
+#[tokio::test]
+async fn submit_task_rejects_unknown_template() {
+    // WP-5: a template_id not in the signed/trusted catalog is rejected with
+    // 400 TASK_TEMPLATE_NOT_FOUND and never enqueued.
+    let app = state();
+    let queue = app.queue.clone();
+    let addr = spawn_api(app).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/tasks"))
+        .json(&serde_json::json!({"template_id": "nonexistent.template.v9"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "TASK_TEMPLATE_NOT_FOUND");
+    // Nothing should have been enqueued.
+    assert!(queue.is_empty().await);
+}
+
+#[tokio::test]
+async fn submit_task_rejects_missing_template() {
+    let addr = spawn_api(state()).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/tasks"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "TASK_TEMPLATE_REQUIRED");
 }
 
 #[tokio::test]

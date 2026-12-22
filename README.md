@@ -77,6 +77,11 @@ documentation.
 | Path | What lives here |
 | :--- | :--- |
 | `xmatr-control-plane/` | Rust control plane — Task API, scheduler, node mTLS channel |
+| `xmatr-templates/` | Rust crate: signed template manifests, catalog, sign/verify CLI |
+| `templates/` | Shipped task templates (`gpu.benchmark.v1`, `image.transform.v1`) + runtimes |
+| `sdk/` | `xmatr-sdk` Python client (TLS verification enforced) + cross-language manifest verifier |
+| `xmatr-node/` | Rust node client + WP-4 Win32 supervisor isolation |
+| `xmatr-protocol/` | Shared protocol types |
 | `assets/` | Brand identity: `logo.svg`, `logo-dark.svg`, `icon.svg` |
 | `.github/workflows/` | CI — fmt, clippy, build, test |
 | `rust-toolchain.toml` | Pinned stable Rust toolchain |
@@ -144,11 +149,29 @@ This P0 skeleton is a forward-compatible subset of the `08` protocol schema:
 optional `LeaseAssign` / `NodeRegister` fields are accepted and echoed but not
 yet semantically modeled. Known deferrals tracked for later work packages:
 
-- **S4 / WP-5**: `POST /v1/tasks` does not yet validate `template_id` against a
-  template catalog (`TODO(WP-5)` in `xmatr-control-plane/src/api.rs`).
+- **WP-5 (done)**: `POST /v1/tasks` validates `template_id` against a signed,
+  publisher-trusted template catalog; unknown/missing templates are rejected
+  with `TASK_TEMPLATE_NOT_FOUND` / `TASK_TEMPLATE_REQUIRED`. Two signed
+  templates ship under `templates/` and the `xmatr-sdk` Python client verifies
+  their signatures cross-language.
 - **S6 / WP-6**: `scripts/gen_certs.sh` enforces `CA:FALSE` and random serials on
   leaf certs for local dev; production node-cert issuance (real CA, ed25519
   `node_id` bound to cert CN) is hardened in WP-6.
+
+### Verification status (WP-5)
+
+What is verified locally on `aarch64-apple-darwin` vs. what still requires an
+A2000 Windows node (tracked as DEV-38):
+
+| Area | Local (macOS) | A2000 node required |
+| :--- | :--- | :--- |
+| `cargo fmt` / `clippy` / `test` / `build` | pass (RC=0) | — |
+| `xmatr-sdk` tests (incl. cross-language manifest verify, `verify_ssl=False` rejected) | pass | — |
+| E2E submit → verify → execute → report (`scripts/e2e_wp5.py`) | pass | — |
+| Template runtime command execution | pass (CPU fallback for `gpu.benchmark.v1`; Pillow transform for `image.transform.v1`) | — |
+| `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (DEV-38) |
+| `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (DEV-38) |
+| Real GPU throughput metrics from `gpu.benchmark.v1` | not available (`gpu_available: false`) | required (DEV-38) |
 
 ## Contributing
 
