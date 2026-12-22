@@ -1,0 +1,71 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use xmatr_control_plane::queue::{MemoryTaskQueue, TaskQueue};
+use xmatr_control_plane::registry::NodeRegistry;
+use xmatr_control_plane::state::AppState;
+use xmatr_control_plane::{api, tls};
+
+async fn spawn_api(state: AppState) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, api::router(state)).await.unwrap();
+    });
+    // give the server a moment to start accepting
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    addr
+}
+
+fn state() -> AppState {
+    tls::install_default_provider();
+    let queue: Arc<dyn TaskQueue> = Arc::new(MemoryTaskQueue::new());
+    AppState {
+        queue,
+        registry: NodeRegistry::new(),
+        db: None,
+    }
+}
+
+#[tokio::test]
+async fn health_returns_ok() {
+    let addr = spawn_api(state()).await;
+    let resp = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+}
+
+#[tokio::test]
+async fn submit_task_is_queued() {
+    let app = state();
+    let queue = app.queue.clone();
+    let addr = spawn_api(app).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/v1/tasks"))
+        .json(&serde_json::json!({"template_id": "gpu.benchmark.v1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "QUEUED");
+    let task_id = body["task_id"].as_str().unwrap().to_string();
+
+    // The task id the API enqueued must be what the scheduler would pop.
+    let popped = queue.pop().await.unwrap();
+    assert_eq!(popped, task_id);
+}
+
+#[tokio::test]
+async fn list_nodes_empty() {
+    let addr = spawn_api(state()).await;
+    let resp = reqwest::get(format!("http://{addr}/v1/nodes"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body.as_array().unwrap().is_empty());
+}

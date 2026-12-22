@@ -1,0 +1,72 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use xmatr_control_plane::protocol::{Message, MessageBody, NodeRegister};
+use xmatr_control_plane::queue::{MemoryTaskQueue, TaskQueue};
+use xmatr_control_plane::registry::NodeRegistry;
+use xmatr_control_plane::scheduler::Scheduler;
+
+fn register_dummy(registry: &NodeRegistry, node_id: &str) -> mpsc::UnboundedReceiver<Message> {
+    let (tx, rx) = mpsc::unbounded_channel::<Message>();
+    registry.register(
+        NodeRegister {
+            node_id: node_id.to_string(),
+            node_version: "0.1.0".into(),
+            hostname: node_id.to_string(),
+            supported_templates: vec!["gpu.benchmark.v1".into()],
+            heartbeat_interval_seconds: 30,
+            cert_fingerprint: "sha256:abc".into(),
+            cert_serial: "1".into(),
+            signature: None,
+        },
+        tx,
+    );
+    rx
+}
+
+#[tokio::test]
+async fn scheduler_pops_task_and_assigns_node() {
+    let queue: Arc<dyn TaskQueue> = Arc::new(MemoryTaskQueue::new());
+    let registry = NodeRegistry::new();
+    let mut node_rx = register_dummy(&registry, "node-1");
+
+    let scheduler = Scheduler::new(queue.clone(), registry.clone());
+
+    queue.push("task-001").await.unwrap();
+
+    let assigned = tokio::time::timeout(Duration::from_secs(2), scheduler.tick())
+        .await
+        .expect("scheduler tick must complete")
+        .expect("tick must succeed");
+    assert_eq!(assigned.as_deref(), Some("node-1"));
+
+    let msg = tokio::time::timeout(Duration::from_secs(2), node_rx.recv())
+        .await
+        .expect("node must receive the lease")
+        .expect("channel open");
+    match msg.body {
+        MessageBody::LeaseAssign(lease) => {
+            assert_eq!(lease.task_id, "task-001");
+            assert!(!lease.attempt_id.is_empty());
+            assert!(!lease.lease_token.is_empty());
+        }
+        other => panic!("expected LEASE_ASSIGN, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn scheduler_requeues_when_no_node_online() {
+    let queue: Arc<dyn TaskQueue> = Arc::new(MemoryTaskQueue::new());
+    let registry = NodeRegistry::new();
+    // No nodes registered.
+    let scheduler = Scheduler::new(queue.clone(), registry);
+
+    queue.push("task-orphan").await.unwrap();
+    let assigned = scheduler.tick().await.unwrap();
+    assert!(assigned.is_none(), "no node → no assignment");
+
+    // Task must be back in the queue for a later attempt.
+    let requeued = queue.pop().await.unwrap();
+    assert_eq!(requeued, "task-orphan");
+}

@@ -1,0 +1,120 @@
+use std::sync::Arc;
+
+use clap::Parser;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use xmatr_control_plane::config::Config;
+use xmatr_control_plane::error::{Error, Result};
+use xmatr_control_plane::queue::{MemoryTaskQueue, RedisTaskQueue, TaskQueue};
+use xmatr_control_plane::registry::NodeRegistry;
+use xmatr_control_plane::scheduler::Scheduler;
+use xmatr_control_plane::state::AppState;
+use xmatr_control_plane::{api, db, node_channel, tls};
+
+fn build_tls(cfg: &Config) -> Result<Arc<rustls::ServerConfig>> {
+    let ca = cfg
+        .ca_cert
+        .as_ref()
+        .ok_or_else(|| Error::Config("XMATR_CA_CERT is required".into()))?;
+    let cert = cfg
+        .server_cert
+        .as_ref()
+        .ok_or_else(|| Error::Config("XMATR_SERVER_CERT is required".into()))?;
+    let key = cfg
+        .server_key
+        .as_ref()
+        .ok_or_else(|| Error::Config("XMATR_SERVER_KEY is required".into()))?;
+    tls::build_server_config(
+        &std::fs::read(ca)?,
+        &std::fs::read(cert)?,
+        &std::fs::read(key)?,
+        cfg.require_client_cert,
+    )
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    tls::install_default_provider();
+
+    let cfg = Config::parse();
+    let registry = NodeRegistry::new();
+
+    let queue: Arc<dyn TaskQueue> =
+        match RedisTaskQueue::connect(&cfg.redis_url, &cfg.task_queue_key).await {
+            Ok(q) => {
+                info!("redis task queue connected");
+                Arc::new(q)
+            }
+            Err(e) => {
+                error!(error = %e, "redis unavailable; falling back to in-memory queue");
+                Arc::new(MemoryTaskQueue::new())
+            }
+        };
+
+    let db = match &cfg.database_url {
+        Some(url) => match db::connect_pool(url).await {
+            Ok(pool) => {
+                info!("postgres pool connected");
+                Some(pool)
+            }
+            Err(e) => {
+                error!(error = %e, "postgres unavailable; db-backed features disabled");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let state = AppState {
+        queue: queue.clone(),
+        registry: registry.clone(),
+        db,
+    };
+
+    let (shutdown_tx, _) = broadcast::channel::<()>(1);
+    {
+        let trigger = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = trigger.send(());
+        });
+    }
+
+    let tls_config = build_tls(&cfg)?;
+
+    let nc_registry = registry.clone();
+    let nc_shutdown = shutdown_tx.subscribe();
+    let nc_listener = TcpListener::bind(&cfg.node_channel_addr).await?;
+    tokio::spawn(async move {
+        if let Err(e) = node_channel::run(nc_listener, tls_config, nc_registry, nc_shutdown).await {
+            error!(error = %e, "node channel exited");
+        }
+    });
+
+    let sched = Scheduler::new(queue, registry.clone());
+    let sched_shutdown = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        if let Err(e) = sched.run(sched_shutdown).await {
+            error!(error = %e, "scheduler exited");
+        }
+    });
+
+    let api_listener = TcpListener::bind(&cfg.api_addr).await?;
+    info!(addr = %cfg.api_addr, "api listening");
+    let mut api_shutdown = shutdown_tx.subscribe();
+    axum::serve(api_listener, api::router(state))
+        .with_graceful_shutdown(async move {
+            let _ = api_shutdown.recv().await;
+        })
+        .await?;
+
+    Ok(())
+}
