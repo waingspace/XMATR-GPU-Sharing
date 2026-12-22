@@ -40,8 +40,11 @@ pub async fn upsert_registration(
             cert_fingerprint = EXCLUDED.cert_fingerprint,
             cert_serial = EXCLUDED.cert_serial,
             cert_not_after = EXCLUDED.cert_not_after,
-            revoked_at = NULL,
             updated_at = now()
+            -- Note: revoked_at is intentionally NOT reset here. Only the initial
+            -- INSERT sets it NULL; a reconnect must not silently un-revoke a node
+            -- that an operator explicitly revoked (revocation is lifted out of
+            -- band by an admin action, tracked separately).
         "#,
     )
     .bind(&reg.node_id)

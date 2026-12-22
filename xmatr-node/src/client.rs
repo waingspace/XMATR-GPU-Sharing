@@ -58,9 +58,11 @@ impl NodeClient {
 
         let tcp = TcpStream::connect(addr).await?;
         let connector = TlsConnector::from(client_cfg);
-        // The server cert is issued for 127.0.0.1 in dev; use the IP as the SNI.
-        let server_name = rustls::pki_types::ServerName::try_from(addr.to_string())
-            .or_else(|_| rustls::pki_types::ServerName::try_from("127.0.0.1".to_string()))
+        // SNI must be the host the server cert is issued for — derived from the
+        // configured address, never a hardcoded fallback, so a mismatched cert
+        // (wrong host) fails the TLS handshake instead of silently connecting.
+        let host = parse_host(addr)?;
+        let server_name = rustls::pki_types::ServerName::try_from(host)
             .map_err(|e| Error::Tls(format!("invalid server name: {e}")))?;
         let tls = connector.connect(server_name, tcp).await?;
         let mut stream = BufReader::new(tls);
@@ -166,6 +168,38 @@ async fn write_message<S: AsyncWriteExt + Unpin>(stream: &mut S, msg: &Message) 
     Ok(())
 }
 
+/// Extract the host part of a `host:port` control-plane address, for use as the
+/// TLS SNI server name. Supports IPv4 (`127.0.0.1:8091`), DNS hostnames
+/// (`control.example.com:8091`), and bracketed IPv6 (`[::1]:8091`).
+fn parse_host(addr: &str) -> Result<String> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| Error::Config(format!("invalid bracketed address: {addr}")))?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return Err(Error::Config(format!("empty host in address: {addr}")));
+        }
+        return Ok(host.to_string());
+    }
+    match addr.rsplit_once(':') {
+        Some((host, _port)) => {
+            if host.is_empty() {
+                Err(Error::Config(format!("empty host in address: {addr}")))
+            } else {
+                Ok(host.to_string())
+            }
+        }
+        None => {
+            if addr.is_empty() {
+                Err(Error::Config("empty control plane address".into()))
+            } else {
+                Ok(addr.to_string())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +254,36 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn parse_host_ipv4() {
+        assert_eq!(parse_host("127.0.0.1:8091").unwrap(), "127.0.0.1");
+        assert_eq!(parse_host("10.0.0.5:8091").unwrap(), "10.0.0.5");
+    }
+
+    #[test]
+    fn parse_host_dns_name() {
+        assert_eq!(
+            parse_host("control.example.com:8091").unwrap(),
+            "control.example.com"
+        );
+        assert_eq!(parse_host("node-gw:8091").unwrap(), "node-gw");
+    }
+
+    #[test]
+    fn parse_host_ipv6_brackets() {
+        assert_eq!(parse_host("[::1]:8091").unwrap(), "::1");
+        assert_eq!(parse_host("[2001:db8::1]:8091").unwrap(), "2001:db8::1");
+        // Bracketed without a port is still a valid host.
+        assert_eq!(parse_host("[fe80::1]").unwrap(), "fe80::1");
+    }
+
+    #[test]
+    fn parse_host_rejects_empty_or_malformed() {
+        assert!(parse_host("").is_err());
+        assert!(parse_host(":8091").is_err());
+        assert!(parse_host("[::1").is_err()); // missing closing bracket
+        assert!(parse_host("[]:8091").is_err()); // empty bracketed host
     }
 }

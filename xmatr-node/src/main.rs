@@ -46,6 +46,9 @@ async fn main() -> Result<(), Error> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(cert::secrets_dir);
     std::fs::create_dir_all(&secrets_dir)?;
+    // Restrict the secrets dir to the node service account on Unix (Windows ACL
+    // is applied at install time, WP-6).
+    set_mode(&secrets_dir, 0o700)?;
 
     let ca_cert_pem = std::fs::read(&args.ca_cert)?;
     let identity = Arc::new(load_or_generate_identity(&secrets_dir)?);
@@ -77,12 +80,29 @@ fn load_or_generate_identity(dir: &std::path::Path) -> Result<NodeIdentity, Erro
     let path = dir.join("node-identity.key");
     if path.exists() {
         let der = std::fs::read(&path)?;
+        // Harden an existing key in case it was created with looser perms.
+        set_mode(&path, 0o600)?;
         return NodeIdentity::from_pkcs8(&der);
     }
     let identity = NodeIdentity::generate()?;
     std::fs::write(&path, identity.to_pkcs8())?;
+    set_mode(&path, 0o600)?;
     info!(path = %path.display(), "generated and persisted new node identity");
     Ok(identity)
+}
+
+/// Set the permission bits of `path` to `mode` on Unix; no-op elsewhere (Windows
+/// ACLs are managed at install time).
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &std::path::Path, _mode: u32) -> Result<(), Error> {
+    Ok(())
 }
 
 fn hostname_or_default() -> String {

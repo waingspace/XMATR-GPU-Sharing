@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use xmatr_control_plane::identity;
 use xmatr_control_plane::node_channel;
+use xmatr_control_plane::protocol::{Heartbeat, Message, MessageBody};
 use xmatr_control_plane::registry::NodeRegistry;
 use xmatr_control_plane::tls;
 
@@ -27,7 +28,7 @@ use common::{connect_mtls, make_certs, read_message, register_message, write_mes
 const MIGRATION_SQL: &str =
     include_str!("../../infra/migrations/20261222000000_p0_core_schema.sql");
 
-#[derive(sqlx::FromRow, Debug)]
+#[derive(sqlx::FromRow, Debug, Clone)]
 struct NodeRow {
     id: String,
     hostname: String,
@@ -36,6 +37,7 @@ struct NodeRow {
     cert_not_after: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
     health_status: String,
+    last_heartbeat: Option<DateTime<Utc>>,
 }
 
 fn test_database_url() -> Option<String> {
@@ -58,6 +60,49 @@ fn url_with_schema(base: &str, schema: &str) -> String {
     let encoded = value.replace(' ', "%20").replace('=', "%3D");
     let sep = if base.contains('?') { '&' } else { '?' };
     format!("{base}{sep}options={encoded}")
+}
+
+/// A throwaway database: a fresh schema with the core migration applied. Calls
+/// `teardown` to drop the schema when done.
+struct TestDb {
+    pool: Arc<PgPool>,
+    base: PgPool,
+    schema: String,
+}
+
+impl TestDb {
+    async fn new(base_url: &str) -> Self {
+        let schema = unique_schema();
+        let base = PgPool::connect(base_url).await.expect("connect base db");
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&base)
+            .await
+            .expect("create test schema");
+        let pool = Arc::new(
+            PgPool::connect(&url_with_schema(base_url, &schema))
+                .await
+                .expect("connect test schema"),
+        );
+        // Apply the core migration as one batch (simple query protocol) so
+        // comments containing semicolons do not fragment the statements.
+        use sqlx::Executor;
+        (&*pool)
+            .execute(MIGRATION_SQL)
+            .await
+            .expect("apply core migration");
+        Self { pool, base, schema }
+    }
+
+    async fn teardown(self) {
+        sqlx::query(&format!(
+            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+            self.schema
+        ))
+        .execute(&self.base)
+        .await
+        .expect("drop test schema");
+        self.base.close().await;
+    }
 }
 
 async fn spawn_channel(
@@ -94,7 +139,7 @@ async fn wait_for_row(pool: &PgPool, node_id: &str) -> NodeRow {
     while start.elapsed() < Duration::from_secs(5) {
         if let Ok(row) = sqlx::query_as::<_, NodeRow>(
             "SELECT id, hostname, cert_fingerprint, cert_serial, cert_not_after, \
-             revoked_at, health_status FROM nodes WHERE id = $1",
+             revoked_at, health_status, last_heartbeat FROM nodes WHERE id = $1",
         )
         .bind(node_id)
         .fetch_one(pool)
@@ -107,36 +152,25 @@ async fn wait_for_row(pool: &PgPool, node_id: &str) -> NodeRow {
     panic!("node row for {node_id} never appeared in nodes table");
 }
 
+async fn fetch_row(pool: &PgPool, node_id: &str) -> Option<NodeRow> {
+    sqlx::query_as::<_, NodeRow>(
+        "SELECT id, hostname, cert_fingerprint, cert_serial, cert_not_after, \
+         revoked_at, health_status, last_heartbeat FROM nodes WHERE id = $1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+    .expect("fetch node row")
+}
+
 #[tokio::test]
 async fn registration_persists_cert_binding_to_nodes_table() {
     let Some(base_url) = test_database_url() else {
         eprintln!("XMATR_TEST_DATABASE_URL not set; skipping node-registration DB test");
         return;
     };
-
-    let schema = unique_schema();
-    // Create the throwaway schema on the base connection (default search_path).
-    let base_pool = PgPool::connect(&base_url).await.expect("connect base db");
-    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-        .execute(&base_pool)
-        .await
-        .expect("create test schema");
-
-    // Pool scoped to the throwaway schema.
-    let pool = Arc::new(
-        PgPool::connect(&url_with_schema(&base_url, &schema))
-            .await
-            .expect("connect test schema"),
-    );
-
-    // Apply the core migration inside the throwaway schema. The script is sent
-    // as one batch (simple query protocol) so comments containing semicolons do
-    // not fragment the statements.
-    use sqlx::Executor;
-    (&*pool)
-        .execute(MIGRATION_SQL)
-        .await
-        .expect("apply core migration");
+    let db = TestDb::new(&base_url).await;
+    let pool = db.pool.clone();
 
     let certs = make_certs();
     let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
@@ -149,14 +183,10 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg.clone()).await;
     write_message(&mut stream, &register_message(&certs)).await;
-    // Drain the server-side registration ACK (if any) so the channel stays open
-    // long enough for the async DB write to land.
     let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream)).await;
 
     let row = wait_for_row(&pool, &certs.identity.node_id).await;
 
-    // Identity binding: the stored node_id embeds the ed25519 public key, and
-    // the cert fields match the certificate the node actually presented.
     assert_eq!(row.id, certs.identity.node_id);
     assert_eq!(row.hostname, "test-node");
     assert!(
@@ -182,8 +212,8 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     );
     assert_eq!(row.health_status, "online");
 
-    // UPSERT idempotency: a second registration from the same identity must
-    // refresh the row, not create a duplicate, and keep revoked_at NULL.
+    // UPSERT idempotency: a second registration refreshes the row, does not
+    // duplicate it, and keeps revoked_at NULL.
     let mut stream2 = connect_mtls(addr, client_cfg).await;
     write_message(&mut stream2, &register_message(&certs)).await;
     let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream2)).await;
@@ -199,10 +229,86 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     let row2 = wait_for_row(&pool, &certs.identity.node_id).await;
     assert!(row2.revoked_at.is_none());
 
-    // Cleanup the throwaway schema.
-    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
-        .execute(&base_pool)
+    db.teardown().await;
+}
+
+/// B-WP3-2 regression: a node that authenticated as A must not be able to mutate
+/// node B's `nodes` row by sending `Heartbeat{node_id: B}`. The control plane
+/// must reject the mismatched heartbeat and leave B's row untouched.
+#[tokio::test]
+async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
+    let Some(base_url) = test_database_url() else {
+        eprintln!("XMATR_TEST_DATABASE_URL not set; skipping spoofed-heartbeat DB test");
+        return;
+    };
+    let db = TestDb::new(&base_url).await;
+    let pool = db.pool.clone();
+
+    let certs = make_certs(); // identity A + its CA
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
+
+    // Identity B with a client cert issued from the *same* CA (so the server
+    // trusts it) and CN bound to B's node_id.
+    let id_b = common::NodeIdentity::generate();
+    let b_client = certs.issue_client(&id_b.node_id);
+
+    // Register B over its own authenticated connection.
+    let cfg_b = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        b_client.cert_pem.as_bytes(),
+        b_client.key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream_b = connect_mtls(addr, cfg_b).await;
+    let reg_b =
+        common::signed_register_for(&id_b, &b_client.fingerprint, &b_client.serial_hex, None);
+    write_message(&mut stream_b, &reg_b).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream_b)).await;
+    let row_b_before = wait_for_row(&pool, &id_b.node_id).await;
+    assert_eq!(row_b_before.health_status, "online");
+
+    // Register A over its own authenticated connection.
+    let cfg_a = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream_a = connect_mtls(addr, cfg_a).await;
+    write_message(&mut stream_a, &register_message(&certs)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream_a)).await;
+    let _row_a = wait_for_row(&pool, &certs.identity.node_id).await;
+
+    // From A's connection, send a heartbeat that claims to be B and reports
+    // unhealthy. Under the old (buggy) code this would flip B's health_status
+    // to 'unhealthy'; the fix rejects it and must leave B unchanged.
+    let spoof = Message::new(MessageBody::Heartbeat(Box::new(Heartbeat {
+        node_id: id_b.node_id.clone(),
+        healthy: false,
+    })));
+    write_message(&mut stream_a, &spoof).await;
+    // Give the server time to process the (rejected) heartbeat and close A's
+    // connection, then re-read B's row.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let row_b_after = fetch_row(&pool, &id_b.node_id)
         .await
-        .expect("drop test schema");
-    base_pool.close().await;
+        .expect("B row must still exist");
+    assert_eq!(
+        row_b_after.health_status, "online",
+        "B health_status must not change from a spoofed A heartbeat"
+    );
+    assert_eq!(
+        row_b_after.last_heartbeat, row_b_before.last_heartbeat,
+        "B last_heartbeat must not be touched by a spoofed A heartbeat"
+    );
+
+    // Sanity: the spoof never created a stray row keyed on A's id for B, and A
+    // is still online.
+    let row_a = fetch_row(&pool, &certs.identity.node_id)
+        .await
+        .expect("A row must exist");
+    assert_eq!(row_a.health_status, "online");
+
+    db.teardown().await;
 }

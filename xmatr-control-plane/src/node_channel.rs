@@ -219,9 +219,23 @@ async fn handle_connection(
         match serde_json::from_str::<Message>(line.trim()) {
             Ok(m) => match m.body {
                 MessageBody::Heartbeat(hb) => {
-                    debug!(node_id = %hb.node_id, "heartbeat");
+                    // B-WP3-2: a heartbeat is only trusted for the node that
+                    // authenticated this connection. A peer declaring a
+                    // different node_id is trying to mutate another node's
+                    // registry/DB state — reject it and close the channel.
+                    if hb.node_id != node_id {
+                        warn!(
+                            declared = %hb.node_id,
+                            authenticated = %node_id,
+                            "security: heartbeat node_id mismatch; closing connection"
+                        );
+                        return Err(Error::Protocol(
+                            "heartbeat node_id does not match authenticated node".into(),
+                        ));
+                    }
+                    debug!(node_id = %node_id, "heartbeat");
                     if let Some(pool) = &db {
-                        let _ = nodes::touch_heartbeat(pool, &hb.node_id, hb.healthy).await;
+                        let _ = nodes::touch_heartbeat(pool, &node_id, hb.healthy).await;
                     }
                 }
                 MessageBody::TaskComplete(tc) => {
