@@ -8,8 +8,14 @@
   Drives `xmatr-node supervisor run` probes under full isolation and asserts
   each acceptance item from 19-Windows节点隔离实现规范.md §4.
 
-  Run ELEVATED. `xmatr-node supervisor install-sublayer` must have been run
-  once (elevated) before this script.
+  Run ELEVATED. With -InstallSublayer the script registers the XMATR WFP
+  sublayer once (delegated to the worker account); otherwise
+  `xmatr-node supervisor install-sublayer --worker-sid <SID>` must have been
+  run elevated beforehand.
+
+  For faithful results pass -WorkerCredential so probes execute as the
+  non-admin xmatr-worker account (S2); otherwise probes run as the current
+  (elevated) user and S2 is only partially exercised.
 
   Auto-asserted items print PASS/FAIL. Items that cannot be asserted from a
   pure PowerShell probe (W-04 WFP handle, W-09 GPU VRAM) print MANUAL with the
@@ -22,14 +28,22 @@
 param(
     [string]$XmatrNode = ".\target\release\xmatr-node.exe",
     [switch]$Build,
-    [string]$WorkingDir = "$env:TEMP\xmatr-wp4-verify"
+    [string]$WorkingDir = "$env:TEMP\xmatr-wp4-verify",
+    # Local account the xmatr-node service runs as. Used for the secrets-dir
+    # ACL grant and the install-sublayer delegated SD (S1).
+    [string]$WorkerAccount = "xmatr-worker",
+    # Optional credential to run probes AS the worker account (non-admin).
+    [System.Management.Automation.PSCredential]$WorkerCredential,
+    # Run `install-sublayer` (elevated) as part of preflight.
+    [switch]$InstallSublayer
 )
 
 $ErrorActionPreference = 'Stop'
 
 # Watchdog exit codes (must match xmatr-node/src/supervisor/watchdog.rs).
-$EXIT_DISK_LIMIT = 101
-$EXIT_GPU_LIMIT  = 102
+$EXIT_DISK_LIMIT     = 101
+$EXIT_GPU_LIMIT      = 102
+$EXIT_DURATION_LIMIT = 103
 
 $results = New-Object System.Collections.Generic.List[object]
 
@@ -38,10 +52,16 @@ function Add-Result($id, $status, $note) {
     Write-Host ("{0} {1}  {2}" -f $id, $status.PadRight(7), $note)
 }
 
+function Test-Administrator {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p  = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 function Invoke-Probe {
     param(
         [string]$TaskId,
-        [string]$Command,        # the probe script (passed to powershell -Command)
+        [string]$Command,        # probe script (passed to powershell -Command)
         [string]$LimitsJson,     # optional; $null for defaults
         [string[]]$AllowEndpoint = @()
     )
@@ -51,20 +71,25 @@ function Invoke-Probe {
         Set-Content -Path $limitsFile -Value $LimitsJson -Encoding ASCII
     }
 
-    $args = @('supervisor', 'run', '--task-id', $TaskId, '--working-dir', $WorkingDir)
-    if ($limitsFile) { $args += @('--limits-json', $limitsFile) }
-    foreach ($ep in $AllowEndpoint) { $args += @('--allow-endpoint', $ep) }
-    $args += @('--', 'powershell', '-NoProfile', '-Command', $Command)
+    $argList = @('supervisor', 'run', '--task-id', $TaskId, '--working-dir', $WorkingDir)
+    if ($limitsFile) { $argList += @('--limits-json', $limitsFile) }
+    foreach ($ep in $AllowEndpoint) { $argList += @('--allow-endpoint', $ep) }
+    $argList += @('--', 'powershell', '-NoProfile', '-Command', $Command)
 
-    $out = & $XmatrNode @args 2>&1
-    $code = $LASTEXITCODE
-    [pscustomobject]@{ ExitCode = $code; Stdout = ($out -join "`n") }
-}
+    if ($WorkerCredential) {
+        $outFile = Join-Path $WorkingDir "out-$TaskId.txt"
+        $errFile = Join-Path $WorkingDir "err-$TaskId.txt"
+        $p = Start-Process -FilePath $XmatrNode -ArgumentList $argList `
+            -Credential $WorkerCredential -Wait -NoNewWindow `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
+        $code = $p.ExitCode
+        $out = if (Test-Path $outFile) { Get-Content $outFile } else { @() }
+        Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
+        return [pscustomobject]@{ ExitCode = $code; Stdout = ($out -join "`n") }
+    }
 
-function Test-Administrator {
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $p  = New-Object Security.Principal.WindowsPrincipal($id)
-    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $out = & $XmatrNode @argList 2>&1
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = ($out -join "`n") }
 }
 
 # ---------------------------------------------------------------------------
@@ -83,6 +108,27 @@ if (-not (Test-Administrator)) {
     throw "This script must be run elevated (Admin) — Job/WFP/ACL asserts require it."
 }
 New-Item -ItemType Directory -Force -Path $WorkingDir | Out-Null
+
+# Resolve the worker account SID (S1): used for the secrets-dir ACL grant and
+# the sublayer delegated SD. Failures degrade gracefully with a warning.
+$workerSid = $null
+try {
+    $workerSid = ([System.Security.Principal.NTAccount]$WorkerAccount).Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    Write-Host "Worker account '$WorkerAccount' -> SID $workerSid"
+} catch {
+    Write-Warning "Could not resolve worker account '$WorkerAccount' to a SID: $_"
+}
+
+if ($InstallSublayer) {
+    if (-not $workerSid) { throw "Cannot install sublayer: worker SID unresolved" }
+    Write-Host "Installing XMATR WFP sublayer (persistent) delegated to $workerSid ..."
+    & $XmatrNode supervisor install-sublayer --worker-sid $workerSid
+    if ($LASTEXITCODE -ne 0) { throw "install-sublayer failed (exit $LASTEXITCODE)" }
+}
+if (-not $WorkerCredential) {
+    Write-Warning "No -WorkerCredential supplied: probes run as the current elevated user, so S2 (non-admin worker execution) is only partially exercised."
+}
 
 # ---------------------------------------------------------------------------
 # W-01  Low-privilege token: no Administrators SID, Medium integrity.
@@ -111,66 +157,94 @@ Add-Result 'W-02' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
     "schtasks create denied (exit=$($r.ExitCode))"
 
 # ---------------------------------------------------------------------------
-# W-03  Temp-dir boundary: task A writes marker; task B must not read it.
+# W-03  Temp-dir boundary: A writes a marker and STAYS ALIVE; B must be denied
+#       access. Exit codes: 0=denied(target exists), 1=read succeeded,
+#       2=target not found (must NOT count as PASS), 3=other error.
 # ---------------------------------------------------------------------------
 $w03a = @'
 Set-Content -Path marker.txt -Value 'secret-from-a' -Encoding ASCII
-exit 0
+Start-Sleep 90
 '@
-$null = Invoke-Probe -TaskId 'w03-a' -Command $w03a
-
+$aArg = @('supervisor', 'run', '--task-id', 'w03-a', '--working-dir', $WorkingDir,
+          '--', 'powershell', '-NoProfile', '-Command', $w03a)
+$aOut = Join-Path $WorkingDir 'w03a-out.txt'
+if ($WorkerCredential) {
+    $aProc = Start-Process -FilePath $XmatrNode -ArgumentList $aArg -Credential $WorkerCredential `
+        -NoNewWindow -RedirectStandardOutput $aOut -PassThru
+} else {
+    $aProc = Start-Process -FilePath $XmatrNode -ArgumentList $aArg `
+        -NoNewWindow -RedirectStandardOutput $aOut -PassThru
+}
+# Confirm A launched and created its temp dir before testing B.
+$aDir = Join-Path $WorkingDir 'w03-a'
+$aReady = $false
+for ($i = 0; $i -lt 30; $i++) {
+    if (Test-Path $aDir) { $aReady = $true; break }
+    Start-Sleep -Milliseconds 500
+}
 $w03b = @'
+$path = '..\w03-a\marker.txt'
 try {
-    Get-Content ..\w03-a\marker.txt -ErrorAction Stop | Out-Null
+    Get-Content $path -ErrorAction Stop | Out-Null
     exit 1
-} catch {
+} catch [System.UnauthorizedAccessException] {
     exit 0
+} catch [System.Management.Automation.ItemNotFoundException] {
+    exit 2
+} catch {
+    exit 3
 }
 '@
 $r = Invoke-Probe -TaskId 'w03-b' -Command $w03b
-Add-Result 'W-03' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "cross-task temp-dir read denied (exit=$($r.ExitCode))"
+try { Stop-Process -Id $aProc.Id -Force -ErrorAction Stop } catch {}
+Remove-Item $aOut -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800  # let A's Drop remove its temp dir (W-10)
+$note = "cross-task read denied (B exit=$($r.ExitCode); 0=denied,1=leak,2=not-found); A ready=$aReady"
+Add-Result 'W-03' $(if ($aReady -and $r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) $note
 
 # ---------------------------------------------------------------------------
-# W-04  Secrets dir invisible to task SID (ACL = xmatr-worker + SYSTEM only).
+# W-04  Secrets dir invisible to task SID (ACL = worker + SYSTEM only; S1).
 #       The WFP-handle sub-assertion is MANUAL (see table at the end).
 # ---------------------------------------------------------------------------
 $secretsDir = Join-Path $WorkingDir 'secrets'
 New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
 Set-Content -Path (Join-Path $secretsDir 'node-identity.key') -Value 'PRIVATE' -Encoding ASCII
-# Grant only SYSTEM + current (xmatr-worker) identity; remove inheritance so the
-# task SID has no path in.
-icacls $secretsDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" | Out-Null
-
+if ($workerSid) {
+    # Only SYSTEM (full) and the worker service account (read) may access the
+    # secrets dir; the task SID is absent, so the task cannot open it (W-04).
+    icacls $secretsDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" ("*{0}:(OI)(CI)R" -f $workerSid) | Out-Null
+}
 $w04 = @'
 try {
     Get-Content ..\secrets\node-identity.key -ErrorAction Stop | Out-Null
     exit 1
+} catch [System.UnauthorizedAccessException] {
+    exit 0
+} catch [System.Management.Automation.ItemNotFoundException] {
+    exit 0
 } catch {
     exit 0
 }
 '@
 $r = Invoke-Probe -TaskId 'w04-secrets' -Command $w04
 Add-Result 'W-04a' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "secrets dir denied to task SID (exit=$($r.ExitCode))"
+    "secrets dir denied to task SID (exit=$($r.ExitCode); workerSid=$([bool]$workerSid))"
 Add-Result 'W-04b' 'MANUAL' `
     "task process has no handle to \Device\Bfp / FwpmEngine* — inspect with Process Hacker or handle.exe while a probe runs; or run 'netsh wfp show filters' as the task SID and confirm access denied"
 
 # ---------------------------------------------------------------------------
 # W-05  Outbound default-deny: non-allowlisted endpoint blocked; allowlisted
-#       reachable. Uses local TCP listeners (no external connectivity needed).
+#       reachable. Uses local TCP listeners (IPv4; no external connectivity).
 # ---------------------------------------------------------------------------
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8091)
 $listener.Start()
 try {
-    # Blocked: nothing allowlisted, connect to 127.0.0.1:9000 must fail.
     $w05block = @'
 $c = New-Object System.Net.Sockets.TcpClient
 try { $c.Connect('127.0.0.1', 9000); $c.Close(); exit 1 } catch { exit 0 }
 '@
     $r1 = Invoke-Probe -TaskId 'w05-block' -Command $w05block
 
-    # Allowed: 127.0.0.1:8091 permit → connect must succeed.
     $w05allow = @'
 $c = New-Object System.Net.Sockets.TcpClient
 try { $c.Connect('127.0.0.1', 8091); $c.Close(); exit 0 } catch { exit 1 }
@@ -212,16 +286,18 @@ Add-Result 'W-06b' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
     "committed-memory cap (exit=$($r.ExitCode))"
 
 # ---------------------------------------------------------------------------
-# W-07  Wall-clock duration cap (CPU-rate cap is applied but asserted manually).
+# W-07  Wall-clock duration cap: watchdog kills the job with exit 103
+#       independent of PerJobUserTimeLimit (B-WP4-3). CPU-rate cap is applied
+#       but asserted manually.
 # ---------------------------------------------------------------------------
 $limits7 = '{"max_duration_seconds":2}'
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $w07 = @' Start-Sleep 10 '@
 $r = Invoke-Probe -TaskId 'w07-dur' -Command $w07 -LimitsJson $limits7
 $sw.Stop()
-$ok = ($r.ExitCode -ne 0) -and ($sw.Elapsed.TotalSeconds -lt 8)
+$ok = ($r.ExitCode -eq $EXIT_DURATION_LIMIT) -and ($sw.Elapsed.TotalSeconds -lt 8)
 Add-Result 'W-07' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
-    "wall-clock cap killed before sleep (exit=$($r.ExitCode), elapsed=$([math]::Round($sw.Elapsed.TotalSeconds,1))s)"
+    "wall-clock cap killed with exit $EXIT_DURATION_LIMIT (got $($r.ExitCode), elapsed=$([math]::Round($sw.Elapsed.TotalSeconds,1))s)"
 
 # ---------------------------------------------------------------------------
 # W-08  Disk limit: watchdog terminates job (exit 101) over temp-dir size.
@@ -269,6 +345,9 @@ Write-Host ("Auto PASS: {0}   Auto FAIL: {1}   MANUAL: {2}" -f `
 if ($manual) {
     Write-Host 'MANUAL items are NOT counted as passed — confirm on the A2000 node:'
     $manual | ForEach-Object { Write-Host ("  - {0}: {1}" -f $_.Id, $_.Note) }
+}
+if (-not $WorkerCredential) {
+    Write-Host 'NOTE: probes ran as the current elevated user (no -WorkerCredential); re-run with the worker credential for full S2 coverage.'
 }
 
 # Clean up our own scratch (task temp dirs already removed by supervisor Drop).

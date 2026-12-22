@@ -86,7 +86,7 @@ mod windows {
 
     /// RAII guard freeing a security descriptor allocated by
     /// `ConvertStringSecurityDescriptorToSecurityDescriptorW` (LocalAlloc).
-    struct SdGuard(PSECURITY_DESCRIPTOR);
+    pub struct SdGuard(PSECURITY_DESCRIPTOR);
     impl Drop for SdGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -94,8 +94,13 @@ mod windows {
             }
         }
     }
+    impl SdGuard {
+        pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+            self.0
+        }
+    }
 
-    fn sddl_to_security_descriptor(sddl: &str) -> Result<SdGuard> {
+    pub fn sddl_to_security_descriptor(sddl: &str) -> Result<SdGuard> {
         let mut wide: Vec<u16> = OsStr::new(sddl).encode_wide().collect();
         wide.push(0);
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -194,7 +199,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::{apply_sddl_to_handle, apply_sddl_to_path};
+pub use windows::{apply_sddl_to_handle, apply_sddl_to_path, sddl_to_security_descriptor, SdGuard};
 
 #[cfg(test)]
 mod tests {

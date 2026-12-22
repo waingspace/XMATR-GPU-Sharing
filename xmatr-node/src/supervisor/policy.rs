@@ -55,21 +55,36 @@ impl TaskLimits {
         let obj = value
             .as_object()
             .ok_or_else(|| Error::Policy("resource_limits must be a JSON object".into()))?;
-        let get_u64 =
-            |k: &str, fallback| -> u64 { obj.get(k).and_then(|v| v.as_u64()).unwrap_or(fallback) };
-        let get_u32 = |k: &str, fallback| -> u32 {
-            obj.get(k)
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(fallback)
+        // A present key must parse to a valid number in range; missing keys fall
+        // back to the template default. An invalid (wrong type / negative /
+        // out-of-range) value is rejected rather than silently ignored, so a
+        // template cannot believe it tightened a limit that actually defaulted
+        // (S6).
+        let req_u64 = |k: &str| -> Result<Option<u64>> {
+            match obj.get(k) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| Error::Policy(format!("{k} must be a non-negative integer"))),
+            }
+        };
+        let req_u32 = |k: &str| -> Result<Option<u32>> {
+            match req_u64(k)? {
+                None => Ok(None),
+                Some(v) => u32::try_from(v)
+                    .map(Some)
+                    .map_err(|_| Error::Policy(format!("{k} exceeds u32 range"))),
+            }
         };
         Ok(Self {
-            max_process_count: get_u32("max_process_count", base.max_process_count),
-            memory_mb: get_u64("memory_mb", base.memory_mb),
-            cpu_rate_percent: get_u32("cpu_rate_percent", base.cpu_rate_percent),
-            max_duration_seconds: get_u64("max_duration_seconds", base.max_duration_seconds),
-            max_disk_mb: get_u64("max_disk_mb", base.max_disk_mb),
-            max_vram_mb: get_u64("max_vram_mb", base.max_vram_mb),
+            max_process_count: req_u32("max_process_count")?.unwrap_or(base.max_process_count),
+            memory_mb: req_u64("memory_mb")?.unwrap_or(base.memory_mb),
+            cpu_rate_percent: req_u32("cpu_rate_percent")?.unwrap_or(base.cpu_rate_percent),
+            max_duration_seconds: req_u64("max_duration_seconds")?
+                .unwrap_or(base.max_duration_seconds),
+            max_disk_mb: req_u64("max_disk_mb")?.unwrap_or(base.max_disk_mb),
+            max_vram_mb: req_u64("max_vram_mb")?.unwrap_or(base.max_vram_mb),
         })
     }
 
@@ -121,8 +136,37 @@ pub enum EndpointError {
     NotAnIp(String),
     #[error("wildcard/unspecified address is not allowed: {0}")]
     WildcardAddress(String),
+    #[error("IPv6 endpoints are not supported in the P0 WFP allowlist: {0}")]
+    Ipv6NotSupported(String),
     #[error("invalid port in endpoint: {0}")]
     InvalidPort(String),
+}
+
+/// Reject a `task_id` that could escape its intended scope (path traversal,
+/// pipe-name injection, null bytes). Used for both the temp-dir name and the
+/// per-task named pipe / WFP filter tag (S4).
+pub fn validate_task_id(id: &str) -> Result<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Policy("task_id must not be empty".into()));
+    }
+    if trimmed.len() > 64 {
+        return Err(Error::Policy(
+            "task_id must be at most 64 characters".into(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(Error::Policy("task_id must not contain NUL".into()));
+    }
+    for bad in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+        if trimmed.contains(bad) {
+            return Err(Error::Policy(format!("task_id must not contain '{bad}'")));
+        }
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(Error::Policy("task_id must not be '.' or '..'".into()));
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -152,9 +196,10 @@ impl Endpoint {
             IpAddr::V4(v4) if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() => {
                 return Err(EndpointError::WildcardAddress(s.to_string()))
             }
-            IpAddr::V6(v6) if v6.is_unspecified() || v6.is_multicast() => {
-                return Err(EndpointError::WildcardAddress(s.to_string()))
-            }
+            // P0 WFP enforcement is IPv4-only (A2000 LAN). Reject IPv6 here rather
+            // than silently emitting a PERMIT filter with no remote-address
+            // condition (which would widen the allowlist). See B-WP4-2.
+            IpAddr::V6(_) => return Err(EndpointError::Ipv6NotSupported(s.to_string())),
             _ => {}
         }
         let port: u16 = port_str
@@ -273,7 +318,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn endpoint_accepts_explicit_ipv4_and_ipv6() {
+    fn endpoint_accepts_explicit_ipv4() {
         assert_eq!(
             Endpoint::parse("192.168.1.10:8091").unwrap(),
             Endpoint {
@@ -281,11 +326,27 @@ mod tests {
                 port: 8091
             }
         );
-        let v6 = Endpoint::parse("[2001:db8::1]:443").unwrap();
-        assert_eq!(v6.port, 443);
-        assert_eq!(v6.to_canonical(), "[2001:db8::1]:443");
         // Loopback is a valid explicit endpoint (dev / local proxy).
         assert!(Endpoint::parse("127.0.0.1:8091").is_ok());
+    }
+
+    #[test]
+    fn endpoint_rejects_ipv6_rather_than_silently_skipping() {
+        // IPv6 must be rejected at the policy layer so the WFP builder can never
+        // emit a PERMIT filter with no remote-address condition (B-WP4-2).
+        for v6 in [
+            "[2001:db8::1]:443",
+            "[::1]:8091",
+            "[fe80::1]:80",
+            "[::]:8091",
+        ] {
+            let err = Endpoint::parse(v6).expect_err("IPv6 must be rejected");
+            assert!(
+                matches!(err, EndpointError::Ipv6NotSupported(_))
+                    || matches!(err, EndpointError::WildcardAddress(_)),
+                "unexpected error kind for {v6}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -295,7 +356,6 @@ mod tests {
             "192.168.1.0/24:8091", // CIDR
             "0.0.0.0/0:8091",      // CIDR wildcard
             "0.0.0.0:8091",        // unspecified
-            "[::]:8091",           // unspecified v6
             "255.255.255.255:53",  // broadcast
             "224.0.0.1:5353",      // multicast
             "192.168.1.10",        // no port
@@ -331,14 +391,39 @@ mod tests {
     fn network_policy_allows_only_exact_match() {
         let pol = NetworkPolicy::from_endpoint_strs(&[
             "192.168.1.10:8091".to_string(),
-            "[::1]:8091".to_string(),
+            "10.0.0.5:443".to_string(),
         ])
         .unwrap();
         assert!(pol.allows("192.168.1.10".parse().unwrap(), 8091));
-        assert!(pol.allows("::1".parse().unwrap(), 8091));
         assert!(!pol.allows("192.168.1.10".parse().unwrap(), 8090)); // wrong port
         assert!(!pol.allows("192.168.1.11".parse().unwrap(), 8091)); // wrong host
         assert!(!pol.allows("1.1.1.1".parse().unwrap(), 53)); // not allowlisted
+    }
+
+    #[test]
+    fn task_limits_from_json_rejects_invalid_values_instead_of_defaulting() {
+        // Negative / wrong-typed values must error, not silently fall back to
+        // the default (S6).
+        assert!(TaskLimits::from_json(&json!({ "memory_mb": -1 })).is_err());
+        assert!(TaskLimits::from_json(&json!({ "memory_mb": "8192" })).is_err());
+        assert!(TaskLimits::from_json(&json!({ "max_process_count": true })).is_err());
+        assert!(TaskLimits::from_json(&json!({ "cpu_rate_percent": 99999999999999u64 })).is_err());
+        // A valid present value still overrides, missing keys still default.
+        let l = TaskLimits::from_json(&json!({ "max_vram_mb": 128 })).unwrap();
+        assert_eq!(l.max_vram_mb, 128);
+        assert_eq!(l.memory_mb, TaskLimits::default().memory_mb);
+    }
+
+    #[test]
+    fn task_id_must_be_a_safe_single_path_component() {
+        assert!(validate_task_id("task-001").is_ok());
+        for bad in ["", "  ", "../etc", "a/b", "a\\b", "a:b", ".", "..", "a\0b"] {
+            assert!(
+                validate_task_id(bad).is_err(),
+                "should reject task_id '{bad}'"
+            );
+        }
+        assert!(validate_task_id(&"x".repeat(65)).is_err());
     }
 
     #[test]

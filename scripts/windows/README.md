@@ -10,7 +10,7 @@ lives behind `#[cfg(windows)]`:
 - Job Object limits (`job.rs`)
 - SDDL ACL application (`acl.rs`)
 - WFP filters (`wfp.rs`)
-- Watchdog disk/VRAM enforcement (`watchdog.rs`)
+- Watchdog disk/VRAM/duration enforcement (`watchdog.rs`)
 - Process launch + cleanup (`runtime.rs`)
 
 **None of that Windows-specific code is compiled or executed on the macOS dev box
@@ -18,54 +18,94 @@ or on Linux CI.** The table below states exactly what was verified locally and
 what must be run on the Windows A2000 node. Items not run locally are **not**
 reported as passed.
 
+## Fixes applied (PR #8 review, 5 blocking + 4 suggestions)
+
+- **B-WP4-1**: `install-sublayer` now opens the Fwpm engine with a **persistent**
+  (non-dynamic) session so the sublayer survives the installer exit, and passes a
+  **delegated SD** (`SYSTEM` + worker SID) to `FwpmSubLayerAdd0`. The runtime
+  still uses a dynamic session for per-task filters.
+- **B-WP4-2**: every WFP filter (permit **and** block) is scoped to the task via an
+  `FWPM_CONDITION_ALE_USER_ID` condition (SD granting only the task SID) at the
+  `ALE_AUTH_CONNECT_V4` layer, so filters never apply machine-wide or across
+  tasks. A PERMIT with no remote conditions is refused. **IPv6 endpoints are
+  rejected at `Endpoint::parse`** (P0 WFP is IPv4-only) rather than silently
+  producing a 0-condition permit.
+- **B-WP4-3**: the watchdog enforces a **wall-clock deadline** (exit `103`)
+  independent of the Job's `PerJobUserTimeLimit` (which only counts CPU time and
+  would let a sleeping task run past its cap).
+- **B-WP4-4**: the W-03 harness keeps task A alive while task B attempts access
+  and distinguishes "access denied (target exists)" from "target not found" via
+  distinct exit codes — `ItemNotFound` no longer counts as PASS.
+- **B-WP4-5**: `Drop for TaskProcess` stops the watchdog thread **first**, before
+  any job/process handle is released, eliminating the use-after-close window.
+- **S1**: the secrets-dir ACL and the sublayer delegated SD use the resolved
+  `xmatr-worker` SID (no longer `BUILTIN\Users`).
+- **S2**: the harness can run probes as the non-admin worker via
+  `-WorkerCredential`; `install-sublayer` is the only elevated step.
+- **S4**: `task_id` is validated as a safe single path component before it is used
+  for the temp-dir / pipe / filter-tag names.
+- **S6**: `TaskLimits::from_json` rejects invalid (wrong-type / negative /
+  out-of-range) values instead of silently falling back to defaults.
+
+S3 / S5 / S7 are tracked in a follow-up issue and are **not** in this change.
+
 ## Run matrix
 
 | Item | What it asserts | Verified locally (macOS) | Must run on A2000 |
 |------|-----------------|--------------------------|-------------------|
-| Unit suite — policy | `Endpoint::parse` (IPv4 / bracketed IPv6 / domain-CIDR-wildcard rejection), `TaskLimits` validate+JSON, `NetworkPolicy` fail-closed + exact match, `EnvPolicy` credential strip | ✅ `cargo test` — 7 tests pass | — |
+| Unit suite — policy | `Endpoint::parse` (IPv4 accept; **IPv6 rejected**; domain/CIDR/wildcard rejection), `TaskLimits` validate + **strict** JSON, `NetworkPolicy` fail-closed + exact match, `EnvPolicy` credential strip, **`validate_task_id`** | ✅ `cargo test` — 11 tests pass | — |
 | Unit suite — acl | SDDL string builders for temp/secrets/control/task pipe; `validate_sid` | ✅ `cargo test` — 5 tests pass | — |
 | Unit suite — job | `JobConfig::from_limits` (MB→bytes, 100ns, validation) | ✅ `cargo test` — 2 tests pass | — |
 | Unit suite — token | `task_sid_string` determinism + uniqueness | ✅ `cargo test` — 2 tests pass | — |
-| Unit suite — wfp | `build_task_filters` fail-closed, permit/block shape, IPv4→u32 byte order | ✅ `cargo test` — 4 tests pass | — |
-| Unit suite — watchdog | `dir_size_bytes`, `parse_nvidia_smi_vram_mb`, `vram_exceeds` | ✅ `cargo test` — 3 tests pass | — |
-| Unit suite — runtime | `TaskLaunch::validate`, command-line quoting | ✅ `cargo test` — 2 tests pass | — |
+| Unit suite — wfp | `build_task_filters` fail-closed, permit/block shape, IPv4→u32 byte order, **wildcard permit rejected**, **no PERMIT without an IPv4 remote (0-condition PERMIT impossible)** | ✅ `cargo test` — 5 tests pass | — |
+| Unit suite — watchdog | `dir_size_bytes`, `parse_nvidia_smi_vram_mb`, `vram_exceeds`, **`wall_clock_exceeded`**, config carries duration | ✅ `cargo test` — 5 tests pass | — |
+| Unit suite — runtime | `TaskLaunch::validate` (incl. task_id), command-line quoting | ✅ `cargo test` — 2 tests pass | — |
 | `cargo fmt --check` | formatting | ✅ RC=0 | — |
-| `cargo clippy -D warnings` | non-Windows build warnings | ✅ RC=0 | run `cargo clippy --target x86_64-pc-windows-msvc -- -D warnings` on/for Windows |
-| `cargo build` Windows target | `#[cfg(windows)]` actually compiles | ❌ not run (no Windows target installed locally) | ✅ required |
+| `cargo clippy -D warnings` | non-Windows build warnings | ✅ RC=0 | run `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` on/for Windows |
+| `cargo build` Windows target | `#[cfg(windows)]` actually compiles (incl. ALE layer / self-relative SD / persistent session) | ❌ not run (no Windows target installed locally) | ✅ required |
 | W-01 low-priv token | no Administrators SID, Medium integrity | ❌ not run | ✅ harness (auto) |
-| W-02 no elevation | schtasks/runas denied | ❌ not run | ✅ harness (auto) |
-| W-03 dir boundary | temp dir ACL = task SID + SYSTEM; cross-task denied | ❌ not run | ✅ harness (auto) |
-| W-04 secrets invisible | secrets dir ACL = xmatr-worker only; task SID denied | ❌ not run | ✅ harness (auto, secrets part) |
+| W-02 no elevation | schtasks denied | ❌ not run | ✅ harness (auto) |
+| W-03 dir boundary | A alive; B denied with target present (exit 0); not-found (exit 2) is FAIL | ❌ not run | ✅ harness (auto) |
+| W-04 secrets invisible | secrets dir ACL = worker SID + SYSTEM; task SID denied | ❌ not run | ✅ harness (auto, secrets part) |
 | W-04 no WFP handle | task process cannot open BFE/WFP engine | ❌ not run | ⚠️ manual (handle inspector) |
-| W-05 outbound block | default-deny; only explicit allowlist + 8091 reachable; MinIO 9000 direct blocked | ❌ not run | ✅ harness (auto, needs a listener or connectivity) |
+| W-05 outbound block | default-deny; only explicit IPv4 allowlist reachable; filters scoped to task SID | ❌ not run | ✅ harness (auto, needs a listener) |
 | W-06 process/memory | Job active-process + committed-memory caps | ❌ not run | ✅ harness (auto) |
-| W-07 CPU/duration | Job CPU rate + wall-clock kill | ❌ not run | ✅ harness (auto, duration part) |
+| W-07 duration | watchdog wall-clock kill with exit 103 (independent of CPU-time limit) | ❌ not run | ✅ harness (auto) |
 | W-08 disk limit | watchdog terminates job (exit 101) over temp-dir size | ❌ not run | ✅ harness (auto) |
 | W-09 GPU soft limit | watchdog terminates job (exit 102) over VRAM | ❌ not run | ⚠️ manual (needs CUDA workload) |
 | W-10 cleanup | no leftover processes/pipes/temp dirs/handles | ❌ not run | ✅ harness (auto) |
 
 ## Running on the A2000 node
 
+The harness runs elevated (needed for Job/WFP/ACL asserts). For faithful S2
+coverage, pass `-WorkerCredential` so the probes execute as the non-admin
+`xmatr-worker`; without it, probes run as the current elevated user and S2 is
+only partially exercised.
+
 ```powershell
 # 1. Build the node binary (Windows, release)
 cargo build --release -p xmatr-node
 
-# 2. Register the XMATR WFP sublayer (elevated, install-time, ONE TIME)
-#    Run from an elevated shell.
-.\target\release\xmatr-node.exe supervisor install-sublayer
+# 2. Register the XMATR WFP sublayer (elevated, install-time, ONE TIME).
+#    --worker-sid is the SID of the xmatr-worker service account that the
+#    runtime runs as; it is delegated add/remove rights on the sublayer.
+$workerSid = ([System.Security.Principal.NTAccount]'xmatr-worker').Translate([System.Security.Principal.SecurityIdentifier]).Value
+.\target\release\xmatr-node.exe supervisor install-sublayer --worker-sid $workerSid
 
-# 3. Run the full W-01..W-10 harness (also elevated — needed for Job/WFP/ACL asserts)
-.\scripts\windows\verify_w01_w10.ps1 -Build
+# 3. Run the full W-01..W-10 harness (elevated). Use -InstallSublayer to fold
+#    step 2 into the harness, and -WorkerCredential to run probes as worker.
+$cred = Get-Credential -UserName xmatr-worker -Message "Run probes as xmatr-worker"
+.\scripts\windows\verify_w01_w10.ps1 -Build -WorkerAccount xmatr-worker -WorkerCredential $cred
 ```
 
 The harness prints a `W-01 .. W-10` PASS/FAIL/MANUAL table and exits 0 only when
-every auto-asserted item passes. MANUAL items (W-04 WFP-handle, W-09 GPU) are
+every auto-asserted item passes. MANUAL items (W-04b WFP-handle, W-09 GPU) are
 listed with the exact manual procedure; they are **not** counted as passed until
 a human/operator confirms them.
 
 ### Manual items
 
-- **W-04 (no WFP handle)**: while a task probe is running, inspect the task
+- **W-04b (no WFP handle)**: while a task probe is running, inspect the task
   process with Process Hacker / `handle.exe` and confirm it has no handle to
   `\Device\Bfp` and no `FwpmEngine*` handle. Alternatively run
   `netsh wfp show filters` as the task SID and confirm access is denied.

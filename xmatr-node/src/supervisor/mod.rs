@@ -13,7 +13,7 @@ pub mod token;
 pub mod watchdog;
 pub mod wfp;
 
-pub use policy::{Endpoint, EnvPolicy, NetworkPolicy, TaskLimits};
+pub use policy::{validate_task_id, Endpoint, EnvPolicy, NetworkPolicy, TaskLimits};
 pub use runtime::{launch, TaskLaunch, TaskProcess};
 
 use std::path::PathBuf;
@@ -40,7 +40,15 @@ pub enum SupervisorCommand {
     Run(RunArgs),
     /// Register the XMATR WFP sublayer. Must run elevated (install-time); the
     /// runtime service account only adds/removes filters inside it.
-    InstallSublayer,
+    InstallSublayer(InstallSublayerArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct InstallSublayerArgs {
+    /// SID of the node worker service account delegated add/remove rights on
+    /// the XMATR sublayer (so the non-admin runtime can manage per-task filters).
+    #[arg(long)]
+    pub worker_sid: String,
 }
 
 #[derive(Args, Debug)]
@@ -53,8 +61,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub limits_json: Option<PathBuf>,
 
-    /// Outbound permit endpoint `IP:port` (repeatable). Empty allowlist = fully
-    /// offline (default-deny). IPv6 in brackets: `[::1]:8091`.
+    /// Outbound permit endpoint `IP:port` (repeatable, IPv4 only). Empty
+    /// allowlist = fully offline (default-deny).
     #[arg(long = "allow-endpoint", value_name = "IP:PORT")]
     pub allow_endpoint: Vec<String>,
 
@@ -73,11 +81,12 @@ pub struct RunArgs {
 pub fn run(cli: SupervisorCli) -> Result<i32> {
     match cli.command {
         SupervisorCommand::Run(args) => run_probe(args),
-        SupervisorCommand::InstallSublayer => install_sublayer(),
+        SupervisorCommand::InstallSublayer(args) => install_sublayer(&args.worker_sid),
     }
 }
 
 fn run_probe(args: RunArgs) -> Result<i32> {
+    validate_task_id(&args.task_id)?;
     let limits = match &args.limits_json {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
@@ -112,18 +121,19 @@ fn run_probe(args: RunArgs) -> Result<i32> {
 }
 
 #[cfg(windows)]
-fn install_sublayer() -> Result<i32> {
-    let engine = wfp::WfpEngine::open_dynamic()?;
-    engine.ensure_sublayer()?;
+fn install_sublayer(worker_sid: &str) -> Result<i32> {
+    let engine = wfp::WfpEngine::open_persistent()?;
+    engine.ensure_sublayer(worker_sid)?;
     println!(
-        "XMATR WFP sublayer registered (GUID {:?})",
-        wfp::XMATR_SUBLAYER_GUID
+        "XMATR WFP sublayer registered (GUID {:?}); worker {}",
+        wfp::XMATR_SUBLAYER_GUID,
+        worker_sid
     );
     Ok(0)
 }
 
 #[cfg(not(windows))]
-fn install_sublayer() -> Result<i32> {
+fn install_sublayer(_worker_sid: &str) -> Result<i32> {
     Err(Error::Policy(
         "WFP sublayer installation is a Windows-only elevated install-time step".into(),
     ))

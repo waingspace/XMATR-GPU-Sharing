@@ -10,12 +10,23 @@ use std::sync::Arc;
 #[cfg(windows)]
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Exit codes the watchdog uses when it terminates a violating Job. The verify
-/// script distinguishes disk vs GPU violations by these codes.
+/// script distinguishes disk/GPU/duration violations by these codes.
 pub const EXIT_DISK_LIMIT: u32 = 101;
 pub const EXIT_GPU_LIMIT: u32 = 102;
+pub const EXIT_DURATION_LIMIT: u32 = 103;
+
+/// True when the wall-clock elapsed since `started_at` has reached `max_seconds`.
+/// Enforced independently of the Job's `PerJobUserTimeLimit` (which only counts
+/// user-mode CPU time and would let a sleeping task run forever) — B-WP4-3.
+pub fn wall_clock_exceeded(started_at: Instant, max_seconds: u64) -> bool {
+    if max_seconds == 0 {
+        return true;
+    }
+    started_at.elapsed() >= Duration::from_secs(max_seconds)
+}
 
 /// Recursively sum the byte size of every regular file under `root`. Errors
 /// during traversal (e.g. a file deleted mid-walk) are ignored: the next poll
@@ -83,6 +94,9 @@ pub struct WatchdogConfig {
     pub interval: Duration,
     pub max_disk_mb: u64,
     pub max_vram_mb: u64,
+    /// Wall-clock cap in seconds; enforced by the watchdog independently of the
+    /// Job's CPU-time limit (B-WP4-3).
+    pub max_duration_seconds: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -91,6 +105,7 @@ impl Default for WatchdogConfig {
             interval: Duration::from_secs(5),
             max_disk_mb: 10_240,
             max_vram_mb: 6144,
+            max_duration_seconds: 3600,
         }
     }
 }
@@ -101,6 +116,7 @@ impl WatchdogConfig {
             interval: Duration::from_secs(5),
             max_disk_mb: limits.max_disk_mb,
             max_vram_mb: limits.max_vram_mb,
+            max_duration_seconds: limits.max_duration_seconds,
         }
     }
 }
@@ -125,8 +141,21 @@ impl Watchdog {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
+        let started_at = Instant::now();
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
+                // Wall-clock deadline (W-07): independent of PerJobUserTimeLimit,
+                // which only counts user-mode CPU time and would let a sleeping
+                // task run past its cap (B-WP4-3).
+                if wall_clock_exceeded(started_at, config.max_duration_seconds) {
+                    tracing::warn!(
+                        task_pid = pid,
+                        limit_secs = config.max_duration_seconds,
+                        "wall-clock duration limit exceeded; terminating job"
+                    );
+                    unsafe { TerminateJobObject(job_handle, EXIT_DURATION_LIMIT) };
+                    break;
+                }
                 // Disk limit (W-08): temp dir size.
                 let disk_mb = dir_size_bytes(&temp_dir) / (1024 * 1024);
                 if disk_mb > config.max_disk_mb {
@@ -226,5 +255,27 @@ mod tests {
         assert!(!vram_exceeds(None, 1000));
         assert!(!vram_exceeds(Some(1000), 1000));
         assert!(vram_exceeds(Some(1001), 1000));
+    }
+
+    #[test]
+    fn wall_clock_exceeded_tracks_elapsed_not_cpu_time() {
+        let start = Instant::now();
+        // max=0 means "already exceeded".
+        assert!(wall_clock_exceeded(start, 0));
+        // A freshly elapsed instant with a generous cap is not exceeded.
+        assert!(!wall_clock_exceeded(start, 3600));
+        // Simulate an instant in the past beyond the cap.
+        let past = Instant::now() - Duration::from_secs(10);
+        assert!(wall_clock_exceeded(past, 5));
+    }
+
+    #[test]
+    fn watchdog_config_carries_duration_limit_from_task_limits() {
+        let limits = super::super::policy::TaskLimits {
+            max_duration_seconds: 120,
+            ..super::super::policy::TaskLimits::default()
+        };
+        let cfg = WatchdogConfig::from_limits(&limits);
+        assert_eq!(cfg.max_duration_seconds, 120);
     }
 }

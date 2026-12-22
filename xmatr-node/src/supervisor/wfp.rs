@@ -116,6 +116,38 @@ mod tests {
     }
 
     #[test]
+    fn no_permit_filter_is_emitted_without_an_ipv4_remote() {
+        // B-WP4-2: a PERMIT must always carry an explicit IPv4 remote address
+        // and a non-zero port, so the Win32 layer can never materialize a
+        // 0-condition (machine-wide) PERMIT. IPv6 is rejected at parse time,
+        // so only IPv4 remotes reach this builder.
+        let pol = NetworkPolicy::from_endpoint_strs(&[
+            "192.168.1.10:8091".to_string(),
+            "10.0.0.5:443".to_string(),
+            "127.0.0.1:9000".to_string(),
+        ])
+        .unwrap();
+        let filters = build_task_filters(&pol).unwrap();
+        for f in &filters {
+            if f.is_permit() {
+                let ep = f
+                    .remote
+                    .as_ref()
+                    .expect("PERMIT must have a remote endpoint (no 0-condition PERMIT)");
+                assert!(
+                    ep.ip.is_ipv4(),
+                    "PERMIT remote must be IPv4 (IPv6 rejected at parse): {ep:?}"
+                );
+                assert_ne!(ep.port, 0, "PERMIT remote port must be non-zero");
+            }
+        }
+        // Exactly one filter carries no remote: the trailing BLOCK-all.
+        let no_remote: Vec<_> = filters.iter().filter(|f| f.remote.is_none()).collect();
+        assert_eq!(no_remote.len(), 1);
+        assert_eq!(no_remote[0].action, FilterAction::Block);
+    }
+
+    #[test]
     fn ipv4_wfp_encoding_is_network_byte_order() {
         // 192.168.1.10 -> 0xC0A8010A
         assert_eq!(ipv4_to_wfp_u32(Ipv4Addr::new(192, 168, 1, 10)), 0xC0A8_010A);
@@ -136,14 +168,19 @@ mod windows {
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
         FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
-        FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+        FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
         FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-        FWPM_LAYER_OUTBOUND_TRANSPORT_V4, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
         FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0,
-        FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_TYPE, FWP_UINT16,
-        FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
+        FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_TYPE,
+        FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorLength, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
+
+    use crate::supervisor::acl::sddl_to_security_descriptor;
 
     /// Fixed GUID identifying the XMATR WFP sublayer. Registered once by the
     /// elevated installer; the runtime service only adds/removes filters within
@@ -158,17 +195,63 @@ mod windows {
         v
     }
 
-    /// RAII wrapper around an open Fwpm engine with a DYNAMIC session: all
-    /// filters/subobjects added in this session are automatically removed when
-    /// the handle closes or the process crashes (W-10 cleanup guarantee).
+    /// Build a self-relative security descriptor byte blob from an SDDL string,
+    /// suitable for a `FWPM_CONDITION_ALE_USER_ID` condition value. Returns the
+    /// owned buffer (must outlive the `FwpmFilterAdd0` call) and the
+    /// `FWP_BYTE_BLOB` that points into it.
+    fn self_relative_sd_blob(sddl: &str) -> Result<(Vec<u8>, FWP_BYTE_BLOB)> {
+        let abs = sddl_to_security_descriptor(sddl)?;
+        let len = unsafe { GetSecurityDescriptorLength(abs.as_ptr()) };
+        let mut buf = vec![0u8; len as usize];
+        let mut needed = len;
+        let ok = unsafe {
+            MakeSelfRelativeSD(
+                abs.as_ptr(),
+                buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Policy(format!(
+                "MakeSelfRelativeSD failed: gle={}",
+                unsafe { GetLastError() }
+            )));
+        }
+        Ok((
+            buf,
+            FWP_BYTE_BLOB {
+                size: needed,
+                data: buf.as_mut_ptr(),
+            },
+        ))
+    }
+
+    /// RAII wrapper around an open Fwpm engine. The runtime uses a DYNAMIC
+    /// session (filters auto-removed on close/crash → W-10); the elevated
+    /// installer uses a PERSISTENT session so the sublayer survives process exit
+    /// (B-WP4-1).
     pub struct WfpEngine {
         handle: HANDLE,
     }
 
     impl WfpEngine {
+        /// Open with a DYNAMIC session: every filter added in this session is
+        /// removed when the handle closes or the process crashes (W-10). Used by
+        /// the runtime for per-task filters.
         pub fn open_dynamic() -> Result<Self> {
+            Self::open(Some(FWPM_SESSION_FLAG_DYNAMIC))
+        }
+
+        /// Open with a non-dynamic (persistent) session: objects added persist
+        /// after the handle closes. Used once, elevated, by `install-sublayer`
+        /// to register the XMATR sublayer with a delegated SD (B-WP4-1).
+        pub fn open_persistent() -> Result<Self> {
+            Self::open(None)
+        }
+
+        fn open(flags: Option<u32>) -> Result<Self> {
             let mut session = unsafe { mem::zeroed::<FWPM_SESSION0>() };
-            session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+            session.flags = flags.unwrap_or(0);
             session.txnWaitTimeoutInMSec = 5000;
             let mut handle: HANDLE = ptr::null_mut();
             let rc = unsafe {
@@ -186,10 +269,12 @@ mod windows {
             Ok(Self { handle })
         }
 
-        /// Register the XMATR sublayer. Intended for the elevated installer; a
-        /// non-admin runtime will fail here with access denied, which is the
-        /// intended security boundary (§3.1).
-        pub fn ensure_sublayer(&self) -> Result<()> {
+        /// Register the XMATR sublayer with a delegated SD granting the runtime
+        /// worker account add/remove rights inside the sublayer, so the
+        /// non-admin runtime can manage per-task filters without machine-wide
+        /// WFP access. Must be called through a PERSISTENT engine so the
+        /// sublayer survives the installer exit (B-WP4-1).
+        pub fn ensure_sublayer(&self, worker_sid: &str) -> Result<()> {
             let name = to_wide("XMATR Task Isolation");
             let desc = to_wide("Per-task outbound permit/block sublayer");
             let mut sub = unsafe { mem::zeroed::<FWPM_SUBLAYER0>() };
@@ -199,8 +284,12 @@ mod windows {
                 description: desc.as_ptr() as _,
             };
             sub.weight = 0x7FFF;
+            // Delegated SD: SYSTEM + the node worker service account get full
+            // control; inheritance broken so no other principal can add filters.
+            let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})");
+            let sd_guard = sddl_to_security_descriptor(&sddl)?;
             self.txn(|_| {
-                let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, ptr::null()) };
+                let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
                 if rc != 0 && rc != FWP_E_ALREADY_EXISTS {
                     return Err(Error::Policy(format!(
                         "FwpmSubLayerAdd0 failed: 0x{rc:08X}"
@@ -210,19 +299,21 @@ mod windows {
             })
         }
 
-        /// Add the per-task permit/block filters. Returns the filter keys so the
-        /// caller can delete them on cleanup. All filters are tagged in a single
+        /// Add the per-task permit/block filters, each scoped to `task_sid` via
+        /// an ALE user-id condition (B-WP4-2). Returns the filter keys so the
+        /// caller can delete them on cleanup. All filters are added in a single
         /// transaction.
         pub fn apply_task_filters(
             &self,
             task_tag: &str,
+            task_sid: &str,
             filters: &[WfpFilter],
         ) -> Result<Vec<GUID>> {
             self.txn(|keys| {
                 for (i, f) in filters.iter().enumerate() {
                     let key = uuid::Uuid::new_v4();
                     let key_guid = guid_from_uuid(key);
-                    self.add_one_filter(task_tag, i, f, &key_guid)?;
+                    self.add_one_filter(task_tag, task_sid, i, f, &key_guid)?;
                     keys.push(key_guid);
                 }
                 Ok(())
@@ -238,6 +329,7 @@ mod windows {
         fn add_one_filter(
             &self,
             task_tag: &str,
+            task_sid: &str,
             index: usize,
             filter: &WfpFilter,
             key: &GUID,
@@ -248,8 +340,27 @@ mod windows {
                 FilterAction::Block => "xmatr outbound default block",
             });
 
-            // Build the condition array (owned for the duration of the call).
-            let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
+            // Every filter is scoped to the task token via ALE_USER_ID: a
+            // self-relative SD granting only the task SID. WFP performs an access
+            // check against the flow's token; a different task's token (different
+            // restricting SID) is denied, so XMATR filters never apply
+            // machine-wide or to another task (B-WP4-2).
+            let user_sddl = format!("D:(A;;GA;;;{task_sid})");
+            let (user_buf, mut user_blob) = self_relative_sd_blob(&user_sddl)?;
+            let mut cond_user = unsafe { mem::zeroed::<FWPM_FILTER_CONDITION0>() };
+            cond_user.fieldKey = FWPM_CONDITION_ALE_USER_ID;
+            cond_user.matchType = FWP_MATCH_EQUAL;
+            cond_user.conditionValue = FWP_CONDITION_VALUE0 {
+                r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 { sd: &mut user_blob },
+            };
+
+            // Permit filters also carry the explicit remote IPv4 address + port.
+            // The block filter has only the user-id condition, so its default-deny
+            // is scoped to this task only.
+            let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(3);
+            conditions.push(cond_user);
+            let mut remote_conditions = 0usize;
             if let Some(ep) = filter.remote {
                 if let std::net::IpAddr::V4(v4) = ep.ip {
                     let mut cond_addr = unsafe { mem::zeroed::<FWPM_FILTER_CONDITION0>() };
@@ -257,10 +368,8 @@ mod windows {
                     cond_addr.matchType = FWP_MATCH_EQUAL;
                     cond_addr.conditionValue = FWP_CONDITION_VALUE0 {
                         r#type: FWP_UINT32,
-                        Anonymous: unsafe {
-                            let mut u = mem::zeroed::<FWP_CONDITION_VALUE0_0>();
-                            u.uint32 = ipv4_to_wfp_u32(v4);
-                            u
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            uint32: ipv4_to_wfp_u32(v4),
                         },
                     };
                     let mut cond_port = unsafe { mem::zeroed::<FWPM_FILTER_CONDITION0>() };
@@ -268,18 +377,20 @@ mod windows {
                     cond_port.matchType = FWP_MATCH_EQUAL;
                     cond_port.conditionValue = FWP_CONDITION_VALUE0 {
                         r#type: FWP_UINT16,
-                        Anonymous: unsafe {
-                            let mut u = mem::zeroed::<FWP_CONDITION_VALUE0_0>();
-                            u.uint16 = ep.port;
-                            u
-                        },
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: ep.port },
                     };
                     conditions.push(cond_addr);
                     conditions.push(cond_port);
+                    remote_conditions += 2;
                 }
-                // IPv6 endpoints are accepted by the policy parser but P0 WFP
-                // enforcement here is IPv4-only; A2000 LAN is IPv4. Documented
-                // in the verify README.
+                // IPv6 is rejected at Endpoint::parse, so a PERMIT cannot arrive
+                // here without IPv4 remote conditions. Defensive guard: never
+                // emit a PERMIT with no remote conditions (B-WP4-2).
+            }
+            if filter.is_permit() && remote_conditions == 0 {
+                return Err(Error::Policy(format!(
+                    "refusing 0-condition PERMIT for task {task_tag}#{index}"
+                )));
             }
 
             let action_type = match filter.action {
@@ -292,14 +403,12 @@ mod windows {
                 name: name.as_ptr() as _,
                 description: desc.as_ptr() as _,
             };
-            f.layerKey = FWPM_LAYER_OUTBOUND_TRANSPORT_V4;
+            f.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
             f.subLayerKey = XMATR_SUBLAYER_GUID;
             f.weight = FWP_VALUE0 {
                 r#type: FWP_UINT32,
-                Anonymous: unsafe {
-                    let mut u = mem::zeroed::<FWP_VALUE0_0>();
-                    u.uint32 = filter.weight;
-                    u
+                Anonymous: FWP_VALUE0_0 {
+                    uint32: filter.weight,
                 },
             };
             f.numFilterConditions = conditions.len() as u32;
@@ -315,8 +424,8 @@ mod windows {
 
             let mut id: u64 = 0;
             let rc = unsafe { FwpmFilterAdd0(self.handle, &f, ptr::null(), &mut id) };
-            // Keep `conditions`/`name`/`desc` alive until after the call.
-            let _ = (&conditions, &name, &desc);
+            // Keep all condition-owned buffers alive until after the call.
+            let _ = (&conditions, &name, &desc, &user_buf, &user_blob);
             if rc != 0 {
                 return Err(Error::Policy(format!(
                     "FwpmFilterAdd0[{task_tag}#{index}] failed: 0x{rc:08X} (gle={})",

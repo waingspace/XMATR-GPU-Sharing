@@ -19,7 +19,7 @@ use super::job::JobConfig;
 use super::job::JobObject;
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::policy::EnvPolicy;
-use super::policy::{NetworkPolicy, TaskLimits};
+use super::policy::{validate_task_id, NetworkPolicy, TaskLimits};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::token::task_sid_string;
 #[cfg(windows)]
@@ -45,9 +45,9 @@ pub struct TaskLaunch {
 
 impl TaskLaunch {
     pub fn validate(&self) -> Result<()> {
-        if self.task_id.trim().is_empty() {
-            return Err(Error::Policy("task_id must not be empty".into()));
-        }
+        // task_id must be a safe single path component (S4): it is used verbatim
+        // for the temp-dir name, the named-pipe name, and the WFP filter tag.
+        validate_task_id(&self.task_id)?;
         if self.command.is_empty() || self.command[0].trim().is_empty() {
             return Err(Error::Policy("command must not be empty".into()));
         }
@@ -137,6 +137,11 @@ impl TaskProcess {
 #[cfg(windows)]
 impl Drop for TaskProcess {
     fn drop(&mut self) {
+        // Stop the watchdog FIRST: its polling thread holds the job handle and
+        // may call TerminateJobObject; the job/process handles drop in field
+        // declaration order after this body, so joining the thread up front
+        // eliminates any use-after-close window (B-WP4-5). stop() is idempotent.
+        self.inner.watchdog.stop();
         // Remove WFP filters, close the pipe, kill the job (kill-on-close ends
         // the process tree), then delete the temp dir. Order matters: filters
         // out first, then the process tree, then scratch.
@@ -201,7 +206,7 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     // 4. WFP: default-deny outbound with explicit IP:port permits. W-05.
     let engine = WfpEngine::open_dynamic()?;
     let filters = build_task_filters(&cfg.network)?;
-    let filter_keys = engine.apply_task_filters(&cfg.task_id, &filters)?;
+    let filter_keys = engine.apply_task_filters(&cfg.task_id, &task_sid, &filters)?;
 
     // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = task SID + SYSTEM. W-04.
     let pipe_name = format!(r"\\.\pipe\xmatr-task-{}", cfg.task_id);
