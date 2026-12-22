@@ -4,12 +4,12 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::identity;
 
-/// Protocol version spoken by this control plane skeleton (see 08-模块边界协议).
+/// Protocol version spoken by this skeleton (see 08-模块边界协议).
 ///
 /// This is a P0 **skeleton subset** of the 08 schema: optional fields are
 /// accepted and echoed so the wire format stays forward-compatible, but typed
 /// modeling of `os` / `hardware_capabilities` / `resource_limits` / etc. lands
-/// in WP-3 (node) and WP-5 (scheduling). Nodes sending a different major/minor
+/// in WP-3 (node) and WP-5 (scheduling). Peers sending a different major/minor
 /// version are rejected at registration (08 `PROTOCOL_VERSION_MISMATCH`).
 pub const PROTOCOL_VERSION: &str = "1.0.0";
 
@@ -58,8 +58,8 @@ impl Message {
         self
     }
 
-    /// Reject messages whose protocol version does not match this control
-    /// plane (08 `PROTOCOL_VERSION_MISMATCH`).
+    /// Reject messages whose protocol version does not match this side (08
+    /// `PROTOCOL_VERSION_MISMATCH`).
     pub fn check_protocol_version(&self) -> Result<()> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(Error::Protocol(format!(

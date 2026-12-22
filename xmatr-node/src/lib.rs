@@ -1,0 +1,13 @@
+//! XMATR node client: ed25519 node identity, mTLS registration against the
+//! control plane (port 8091), lease receive, and heartbeat reporting.
+//!
+//! The wire protocol and identity encoding are shared with the control plane
+//! via the `xmatr-protocol` crate (08-模块边界协议与协作规范).
+
+pub mod cert;
+pub mod client;
+pub mod error;
+pub mod identity;
+pub mod register;
+
+pub use error::{Error, Result};

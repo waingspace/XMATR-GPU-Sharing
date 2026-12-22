@@ -1,0 +1,33 @@
+[package]
+name = "xmatr-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "XMATR node client: node identity, mTLS registration, lease receive, and heartbeat."
+
+[[bin]]
+name = "xmatr-node"
+path = "src/main.rs"
+
+[dependencies]
+xmatr-protocol = { path = "../xmatr-protocol" }
+tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+ring = "0.17"
+base64 = "0.22"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+
+[dev-dependencies]
+rcgen = { version = "0.13", features = ["x509-parser"] }

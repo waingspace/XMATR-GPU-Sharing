@@ -40,7 +40,7 @@ pub fn verify_node_signature(node_id: &str, payload: &[u8], signature_b64: &str)
         .map_err(|_| Error::Protocol("node signature verification failed".into()))
 }
 
-/// Base64-encode bytes (used by tests when building a signed registration).
+/// Base64-encode bytes (used by callers building a signed registration).
 pub fn b64_encode(bytes: &[u8]) -> String {
     B64.encode(bytes)
 }

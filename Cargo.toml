@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xmatr-control-plane"]
+members = ["xmatr-protocol", "xmatr-control-plane", "xmatr-node"]
 
 [workspace.package]
 version = "0.1.0"
