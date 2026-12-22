@@ -1,14 +1,18 @@
+# Local development dependencies only. Credentials below are dev-only defaults —
+# override XMATR_PG_* for any non-local environment (WP-6 hardens production).
+# Ports are bound to 127.0.0.1 so Postgres/Redis are never exposed on the
+# network by accident.
 services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: xmatr
-      POSTGRES_PASSWORD: xmatr
-      POSTGRES_DB: xmatr
+      POSTGRES_USER: ${XMATR_PG_USER:-xmatr}
+      POSTGRES_PASSWORD: ${XMATR_PG_PASSWORD:-xmatr}
+      POSTGRES_DB: ${XMATR_PG_DB:-xmatr}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U xmatr"]
+      test: ["CMD-SHELL", "pg_isready -U ${XMATR_PG_USER:-xmatr}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -16,7 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

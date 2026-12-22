@@ -2,13 +2,17 @@ mod common;
 
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use xmatr_control_plane::node_channel;
 use xmatr_control_plane::registry::NodeRegistry;
 use xmatr_control_plane::tls;
 
-use common::{connect_mtls, make_certs, make_foreign_client, register_message, write_message};
+use common::{
+    connect_mtls, make_certs, make_foreign_client, read_message, register_message, signed_register,
+    signed_register_for, write_message,
+};
 
 async fn spawn_channel(
     certs: &common::TestCerts,
@@ -33,6 +37,22 @@ async fn spawn_channel(
     (addr, shutdown_tx)
 }
 
+/// Poll `f` until it returns true or the timeout elapses; asserts success.
+async fn wait_until<F, Fut>(timeout: Duration, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition not met within {timeout:?}");
+}
+
 #[tokio::test]
 async fn mtls_accepts_valid_client_and_registers_node() {
     let certs = make_certs();
@@ -47,13 +67,13 @@ async fn mtls_accepts_valid_client_and_registers_node() {
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg).await;
 
-    write_message(&mut stream, &register_message(&certs.client_fingerprint)).await;
+    write_message(&mut stream, &register_message(&certs)).await;
 
     // The server must have recorded the node after NODE_REGISTER.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let nodes = registry.list().await;
     assert_eq!(nodes.len(), 1, "node should be registered");
-    assert_eq!(nodes[0].id, "node-test-1");
+    assert_eq!(nodes[0].id, certs.identity.node_id);
     assert!(nodes[0].online);
 }
 
@@ -65,6 +85,7 @@ async fn assert_rejected(
     addr: std::net::SocketAddr,
     client_cfg: std::sync::Arc<rustls::ClientConfig>,
     registry: NodeRegistry,
+    certs: &common::TestCerts,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -75,7 +96,7 @@ async fn assert_rejected(
 
     let mut usable = false;
     if let Ok(mut stream) = connect {
-        let msg = register_message("sha256:deadbeef");
+        let msg = register_message(certs);
         let mut line = serde_json::to_string(&msg).unwrap();
         line.push('\n');
         let _ = stream.write_all(line.as_bytes()).await;
@@ -100,7 +121,7 @@ async fn mtls_rejects_client_without_certificate() {
     let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
 
     let client_cfg = tls::build_client_config_no_auth(certs.ca_pem.as_bytes()).unwrap();
-    assert_rejected(addr, client_cfg, registry).await;
+    assert_rejected(addr, client_cfg, registry, &certs).await;
 }
 
 #[tokio::test]
@@ -116,7 +137,7 @@ async fn mtls_rejects_foreign_ca_client() {
         foreign_key.as_bytes(),
     )
     .unwrap();
-    assert_rejected(addr, client_cfg, registry).await;
+    assert_rejected(addr, client_cfg, registry, &certs).await;
 }
 
 #[tokio::test]
@@ -133,10 +154,16 @@ async fn register_rejects_mismatched_cert_fingerprint() {
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg).await;
 
-    // Lie about the fingerprint: it must not match the peer cert.
+    // Lie about the fingerprint: it must not match the peer cert (B1 check ①).
     write_message(
         &mut stream,
-        &register_message("sha256:00000000000000000000000000000000"),
+        &signed_register(
+            &certs,
+            None,
+            Some("sha256:00000000000000000000000000000000"),
+            None,
+            None,
+        ),
     )
     .await;
 
@@ -163,19 +190,231 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
     )
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg).await;
-    write_message(&mut stream, &register_message(&certs.client_fingerprint)).await;
+    write_message(&mut stream, &register_message(&certs)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Inject a lease directly via the registry (as the scheduler would).
-    let lease = xmatr_control_plane::protocol::LeaseAssign::new("task-abc", "node-test-1");
+    let node_id = certs.identity.node_id.clone();
+    let lease = xmatr_control_plane::protocol::LeaseAssign::new("task-abc", node_id.clone());
     let msg =
         xmatr_control_plane::protocol::Message::new(MessageBody::LeaseAssign(Box::new(lease)));
-    let delivered = registry.send("node-test-1", msg);
+    let delivered = registry.send(&node_id, msg).await;
     assert!(delivered, "registry.send must reach the live channel");
 
-    let received = common::read_message(&mut stream).await;
+    let received = read_message(&mut stream).await;
     match received.body {
         MessageBody::LeaseAssign(l) => assert_eq!(l.task_id, "task-abc"),
         other => panic!("expected LEASE_ASSIGN, got {other:?}"),
     }
+}
+
+/// A peer with a valid CA-signed certificate (CN bound to its own identity)
+/// must not be able to register under a forged `node_id` (B1 check ②).
+#[tokio::test]
+async fn register_rejects_forged_node_id() {
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg).await;
+
+    // Declare a different, well-formed node_id than the cert CN.
+    let victim = common::NodeIdentity::generate();
+    write_message(
+        &mut stream,
+        &signed_register(&certs, Some(&victim.node_id), None, None, None),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        registry.list().await.is_empty(),
+        "forged node_id must not register"
+    );
+}
+
+/// A registration whose ed25519 signature does not verify against the public
+/// key embedded in `node_id` must be rejected (B1 check ②).
+#[tokio::test]
+async fn register_rejects_bad_signature() {
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg).await;
+
+    write_message(
+        &mut stream,
+        &signed_register(&certs, None, None, None, Some("not-a-real-signature")),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        registry.list().await.is_empty(),
+        "bad signature must not register"
+    );
+}
+
+/// A declared cert serial that does not match the peer cert must be rejected
+/// (B1 check ③).
+#[tokio::test]
+async fn register_rejects_mismatched_cert_serial() {
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg).await;
+
+    write_message(
+        &mut stream,
+        &signed_register(&certs, None, None, Some("deadbeefcafebabe"), None),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        registry.list().await.is_empty(),
+        "mismatched cert serial must not register"
+    );
+}
+
+/// A different certificate fingerprint must not be able to hijack an already
+/// registered `node_id` (B1: registry fingerprint override guard). The second
+/// cert is issued from the *same* CA with the same CN, so it passes every
+/// node_channel check (EKU/CN/fingerprint/serial/signature) and is rejected
+/// only by the registry's same-`node_id` different-fingerprint guard.
+#[tokio::test]
+async fn register_rejects_different_fingerprint_for_same_node_id() {
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+
+    // Register the legitimate node first (cert #1).
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg.clone()).await;
+    write_message(&mut stream, &register_message(&certs)).await;
+    wait_until(Duration::from_secs(3), || {
+        let registry = registry.clone();
+        async move {
+            let nodes = registry.list().await;
+            nodes.len() == 1 && nodes[0].online
+        }
+    })
+    .await;
+
+    // Cert #2: same CA, same CN (== node_id), different key → different
+    // fingerprint. It passes all channel checks but the registry must reject
+    // it because this node_id is already owned by cert #1's fingerprint.
+    let client2 = certs.issue_client(&certs.identity.node_id);
+    let client2_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        client2.cert_pem.as_bytes(),
+        client2.key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut astream = connect_mtls(addr, client2_cfg).await;
+    write_message(
+        &mut astream,
+        &signed_register_for(
+            &certs.identity,
+            &client2.fingerprint,
+            &client2.serial_hex,
+            None,
+        ),
+    )
+    .await;
+
+    // The original node must remain registered and online; cert #2 is rejected.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let nodes = registry.list().await;
+    assert_eq!(nodes.len(), 1, "attacker must not replace the node");
+    assert_eq!(nodes[0].id, certs.identity.node_id);
+    assert!(nodes[0].online, "original node must stay online");
+}
+
+/// When a node reconnects, the stale connection dropping must not take the
+/// node offline while the newer connection owns the entry (S8).
+#[tokio::test]
+async fn stale_connection_drop_keeps_reconnected_node_online() {
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+
+    // First connection registers.
+    let mut s1 = connect_mtls(addr, client_cfg.clone()).await;
+    write_message(&mut s1, &register_message(&certs)).await;
+    wait_until(Duration::from_secs(3), || {
+        let registry = registry.clone();
+        async move { registry.list().await.iter().any(|n| n.online) }
+    })
+    .await;
+
+    // Second connection re-registers the same node_id (same fingerprint) →
+    // takes ownership of the registry entry (newer conn_id).
+    let mut s2 = connect_mtls(addr, client_cfg).await;
+    write_message(&mut s2, &register_message(&certs)).await;
+    wait_until(Duration::from_secs(3), || {
+        let registry = registry.clone();
+        async move { registry.list().await.iter().any(|n| n.online) }
+    })
+    .await;
+
+    // Close the stale connection's write side so the server sees EOF and runs
+    // its disconnect handler; poll to confirm the node stays online (the stale
+    // conn_id no longer owns the entry).
+    s1.shutdown().await.ok();
+    drop(s1);
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(600) {
+        let nodes = registry.list().await;
+        assert_eq!(nodes.len(), 1, "node entry must persist");
+        assert!(
+            nodes[0].online,
+            "node must stay online after stale connection drops"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Close the owning connection → node must go offline.
+    s2.shutdown().await.ok();
+    drop(s2);
+    wait_until(Duration::from_secs(5), || {
+        let registry = registry.clone();
+        async move {
+            let nodes = registry.list().await;
+            !nodes.is_empty() && !nodes[0].online
+        }
+    })
+    .await;
 }

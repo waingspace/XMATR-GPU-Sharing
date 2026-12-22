@@ -101,3 +101,37 @@ pub fn cert_fingerprint_sha256(der: &[u8]) -> String {
     hasher.update(der);
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
+
+/// Identity fields parsed from a peer client certificate, used to bind the
+/// mTLS certificate to the node identity declared in `NODE_REGISTER` (B1).
+pub struct PeerCert {
+    /// Subject CommonName, if present.
+    pub common_name: Option<String>,
+    /// Serial number as a lowercase hex string (matches `raw_serial_as_string`).
+    pub serial_hex: String,
+    /// Whether the EKU extension includes `clientAuth`.
+    pub client_auth: bool,
+}
+
+impl PeerCert {
+    pub fn from_der(der: &[u8]) -> Result<Self> {
+        let (_, cert) = x509_parser::parse_x509_certificate(der)
+            .map_err(|e| Error::Tls(format!("parse peer certificate: {e}")))?;
+        let common_name = cert
+            .subject()
+            .iter_common_name()
+            .find_map(|attr| attr.as_str().ok().map(|s| s.to_string()));
+        let serial_hex = cert.raw_serial_as_string();
+        let client_auth = cert
+            .extended_key_usage()
+            .ok()
+            .flatten()
+            .map(|eku| eku.value.client_auth)
+            .unwrap_or(false);
+        Ok(Self {
+            common_name,
+            serial_hex,
+            client_auth,
+        })
+    }
+}

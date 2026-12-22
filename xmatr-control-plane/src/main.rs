@@ -47,15 +47,25 @@ async fn main() -> Result<()> {
     let cfg = Config::parse();
     let registry = NodeRegistry::new();
 
-    let queue: Arc<dyn TaskQueue> =
+    let (queue, queue_degraded): (Arc<dyn TaskQueue>, bool) =
         match RedisTaskQueue::connect(&cfg.redis_url, &cfg.task_queue_key).await {
             Ok(q) => {
                 info!("redis task queue connected");
-                Arc::new(q)
+                (Arc::new(q), false)
             }
             Err(e) => {
-                error!(error = %e, "redis unavailable; falling back to in-memory queue");
-                Arc::new(MemoryTaskQueue::new())
+                if cfg.allow_queue_fallback {
+                    error!(
+                        error = %e,
+                        "redis unavailable; falling back to in-memory queue (degraded)"
+                    );
+                    (Arc::new(MemoryTaskQueue::new()), true)
+                } else {
+                    return Err(Error::Config(format!(
+                        "redis unavailable at {} and XMATR_ALLOW_QUEUE_FALLBACK is not set",
+                        cfg.redis_url
+                    )));
+                }
             }
         };
 
@@ -77,6 +87,7 @@ async fn main() -> Result<()> {
         queue: queue.clone(),
         registry: registry.clone(),
         db,
+        queue_degraded,
     };
 
     let (shutdown_tx, _) = broadcast::channel::<()>(1);

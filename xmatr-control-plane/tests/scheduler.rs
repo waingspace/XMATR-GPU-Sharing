@@ -7,21 +7,29 @@ use xmatr_control_plane::queue::{MemoryTaskQueue, TaskQueue};
 use xmatr_control_plane::registry::NodeRegistry;
 use xmatr_control_plane::scheduler::Scheduler;
 
-fn register_dummy(registry: &NodeRegistry, node_id: &str) -> mpsc::UnboundedReceiver<Message> {
+async fn register_dummy(
+    registry: &NodeRegistry,
+    node_id: &str,
+) -> mpsc::UnboundedReceiver<Message> {
     let (tx, rx) = mpsc::unbounded_channel::<Message>();
-    registry.register(
-        NodeRegister {
-            node_id: node_id.to_string(),
-            node_version: "0.1.0".into(),
-            hostname: node_id.to_string(),
-            supported_templates: vec!["gpu.benchmark.v1".into()],
-            heartbeat_interval_seconds: 30,
-            cert_fingerprint: "sha256:abc".into(),
-            cert_serial: "1".into(),
-            signature: None,
-        },
-        tx,
-    );
+    registry
+        .register(
+            NodeRegister {
+                node_id: node_id.to_string(),
+                node_version: "0.1.0".into(),
+                hostname: node_id.to_string(),
+                os: None,
+                hardware_capabilities: None,
+                supported_templates: vec!["gpu.benchmark.v1".into()],
+                heartbeat_interval_seconds: 30,
+                cert_fingerprint: "sha256:abc".into(),
+                cert_serial: "1".into(),
+                signature: "dummy".into(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
     rx
 }
 
@@ -29,7 +37,7 @@ fn register_dummy(registry: &NodeRegistry, node_id: &str) -> mpsc::UnboundedRece
 async fn scheduler_pops_task_and_assigns_node() {
     let queue: Arc<dyn TaskQueue> = Arc::new(MemoryTaskQueue::new());
     let registry = NodeRegistry::new();
-    let mut node_rx = register_dummy(&registry, "node-1");
+    let mut node_rx = register_dummy(&registry, "node-1").await;
 
     let scheduler = Scheduler::new(queue.clone(), registry.clone());
 

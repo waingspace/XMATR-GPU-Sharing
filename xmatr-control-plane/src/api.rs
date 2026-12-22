@@ -22,7 +22,15 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(s): State<AppState>) -> Response {
-    let queue_ok = s.queue.ready().await;
+    // S3 readiness semantics:
+    // - `queue`: task queue reachable. When Redis is down and the explicit
+    //   in-memory fallback was enabled, `queue_degraded` is true and `queue`
+    //   reports false (the in-memory queue is non-durable and non-shared).
+    // - `db`: PostgreSQL pool reachable. With no `DATABASE_URL` configured the
+    //   data plane is intentionally disabled (WP-1/WP-2 persistence not wired
+    //   on this path), so `db` is false and the endpoint returns 503 until a
+    //   database is configured (e.g. via WP-6 compose).
+    let queue_ok = s.queue.ready().await && !s.queue_degraded;
     let db_ok = match &s.db {
         Some(pool) => db::ping(pool).await.is_ok(),
         None => false,
@@ -34,7 +42,11 @@ async fn ready(State(s): State<AppState>) -> Response {
     };
     (
         code,
-        Json(serde_json::json!({ "queue": queue_ok, "db": db_ok })),
+        Json(serde_json::json!({
+            "queue": queue_ok,
+            "queue_degraded": s.queue_degraded,
+            "db": db_ok,
+        })),
     )
         .into_response()
 }
@@ -58,6 +70,8 @@ struct SubmitTaskResp {
 }
 
 async fn submit_task(State(s): State<AppState>, Json(req): Json<SubmitTaskReq>) -> Response {
+    // TODO(WP-5): validate `template_id` against the template catalog and
+    // return 400 `TASK_TEMPLATE_NOT_FOUND` per 08 error codes (S4).
     let _ = req.template_id;
     let _ = req.params;
     let task_id = uuid::Uuid::new_v4().to_string();

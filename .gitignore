@@ -5,6 +5,7 @@
 # Secrets and local config — never commit
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 *.p12

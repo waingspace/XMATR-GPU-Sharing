@@ -39,6 +39,12 @@ pub struct Config {
     #[arg(long, env = "XMATR_REQUIRE_CLIENT_CERT", default_value = "true")]
     pub require_client_cert: bool,
 
+    /// When Redis is unreachable, fall back to an in-memory queue instead of
+    /// failing startup. Defaults to false: the degraded (non-durable,
+    /// non-shared) queue is opt-in and surfaced in `/health/ready` (S9).
+    #[arg(long, env = "XMATR_ALLOW_QUEUE_FALLBACK", default_value = "false")]
+    pub allow_queue_fallback: bool,
+
     /// Redis list key the scheduler pops task ids from.
     #[arg(long, env = "XMATR_TASK_QUEUE_KEY", default_value = "xmatr:task:queue")]
     pub task_queue_key: String,

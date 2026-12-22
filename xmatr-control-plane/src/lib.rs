@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod identity;
 pub mod node_channel;
 pub mod protocol;
 pub mod queue;

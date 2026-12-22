@@ -25,6 +25,7 @@ fn state() -> AppState {
         queue,
         registry: NodeRegistry::new(),
         db: None,
+        queue_degraded: false,
     }
 }
 
