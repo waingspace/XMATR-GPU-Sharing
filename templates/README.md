@@ -81,7 +81,7 @@ python3 -m xmatr_templates.image_transform
 
 `gpu.benchmark.v1` reports a CPU baseline with `gpu_available: false` when no
 CUDA device is reachable; real GPU metrics require an A2000-class node under the
-supervisor runtime (see DEV-38).
+supervisor runtime (verified on a real Windows node).
 
 ## Rotating the publisher key
 

@@ -9,9 +9,27 @@ jobs:
   rust:
     name: rust (fmt / clippy / build / test)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: xmatr
+          POSTGRES_PASSWORD: xmatr
+          POSTGRES_DB: xmatr
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U xmatr"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      # DB-gated integration tests (xmatr-control-plane/tests/*_db.rs) create an
+      # isolated throwaway schema and never touch real data. Unset, they skip.
+      XMATR_TEST_DATABASE_URL: postgres://xmatr:xmatr@127.0.0.1:5432/xmatr
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.89
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2

@@ -11,7 +11,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -23,10 +23,8 @@ use xmatr_control_plane::protocol::{Heartbeat, Message, MessageBody};
 use xmatr_control_plane::registry::NodeRegistry;
 use xmatr_control_plane::tls;
 
+use common::TestDb;
 use common::{connect_mtls, make_certs, read_message, register_message, write_message};
-
-const MIGRATION_SQL: &str =
-    include_str!("../../infra/migrations/20261222000000_p0_core_schema.sql");
 
 #[derive(sqlx::FromRow, Debug, Clone)]
 struct NodeRow {
@@ -38,71 +36,6 @@ struct NodeRow {
     revoked_at: Option<DateTime<Utc>>,
     health_status: String,
     last_heartbeat: Option<DateTime<Utc>>,
-}
-
-fn test_database_url() -> Option<String> {
-    std::env::var("XMATR_TEST_DATABASE_URL").ok()
-}
-
-fn unique_schema() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("xmatr_test_{nanos}")
-}
-
-/// Build a connection URL whose `search_path` points at `schema`, so every
-/// pooled connection lands in the throwaway schema.
-fn url_with_schema(base: &str, schema: &str) -> String {
-    // options value: `-c search_path=<schema>`, percent-encoded for the URL.
-    let value = format!("-c search_path={schema}");
-    let encoded = value.replace(' ', "%20").replace('=', "%3D");
-    let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}options={encoded}")
-}
-
-/// A throwaway database: a fresh schema with the core migration applied. Calls
-/// `teardown` to drop the schema when done.
-struct TestDb {
-    pool: Arc<PgPool>,
-    base: PgPool,
-    schema: String,
-}
-
-impl TestDb {
-    async fn new(base_url: &str) -> Self {
-        let schema = unique_schema();
-        let base = PgPool::connect(base_url).await.expect("connect base db");
-        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-            .execute(&base)
-            .await
-            .expect("create test schema");
-        let pool = Arc::new(
-            PgPool::connect(&url_with_schema(base_url, &schema))
-                .await
-                .expect("connect test schema"),
-        );
-        // Apply the core migration as one batch (simple query protocol) so
-        // comments containing semicolons do not fragment the statements.
-        use sqlx::Executor;
-        (&*pool)
-            .execute(MIGRATION_SQL)
-            .await
-            .expect("apply core migration");
-        Self { pool, base, schema }
-    }
-
-    async fn teardown(self) {
-        sqlx::query(&format!(
-            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
-            self.schema
-        ))
-        .execute(&self.base)
-        .await
-        .expect("drop test schema");
-        self.base.close().await;
-    }
 }
 
 async fn spawn_channel(
@@ -165,7 +98,7 @@ async fn fetch_row(pool: &PgPool, node_id: &str) -> Option<NodeRow> {
 
 #[tokio::test]
 async fn registration_persists_cert_binding_to_nodes_table() {
-    let Some(base_url) = test_database_url() else {
+    let Some(base_url) = common::test_database_url() else {
         eprintln!("XMATR_TEST_DATABASE_URL not set; skipping node-registration DB test");
         return;
     };
@@ -237,7 +170,7 @@ async fn registration_persists_cert_binding_to_nodes_table() {
 /// must reject the mismatched heartbeat and leave B's row untouched.
 #[tokio::test]
 async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
-    let Some(base_url) = test_database_url() else {
+    let Some(base_url) = common::test_database_url() else {
         eprintln!("XMATR_TEST_DATABASE_URL not set; skipping spoofed-heartbeat DB test");
         return;
     };
@@ -319,7 +252,7 @@ async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
 /// XMATR_TEST_DATABASE_URL).
 #[tokio::test]
 async fn revoked_node_is_rejected_on_reregistration() {
-    let Some(base_url) = test_database_url() else {
+    let Some(base_url) = common::test_database_url() else {
         eprintln!("XMATR_TEST_DATABASE_URL not set; skipping revoked-node DB test");
         return;
     };
@@ -357,7 +290,7 @@ async fn revoked_node_is_rejected_on_reregistration() {
     use tokio::io::AsyncReadExt;
     let mut one = [0u8; 1];
     let read_res = tokio::time::timeout(Duration::from_millis(800), stream2.read(&mut one)).await;
-    let dropped = matches!(read_res, Ok(Ok(0))) || read_res.is_err();
+    let dropped = !matches!(read_res, Ok(Ok(n)) if n > 0);
     assert!(
         dropped,
         "revoked node re-registration must be rejected (connection dropped), got {read_res:?}"
@@ -374,4 +307,48 @@ async fn revoked_node_is_rejected_on_reregistration() {
     );
 
     db.teardown().await;
+}
+
+/// B3: without a database the revocation check cannot run, so the node channel
+/// must fail closed and reject every registration — even with a valid,
+/// unexpired cert. This test needs no Postgres, so it exercises the fail-closed
+/// path in CI even when XMATR_TEST_DATABASE_URL is unset.
+#[tokio::test]
+async fn registration_rejected_when_db_unavailable() {
+    let certs = make_certs();
+    tls::install_default_provider();
+    let tls_config = tls::build_server_config(
+        certs.ca_pem.as_bytes(),
+        certs.server_cert_pem.as_bytes(),
+        certs.server_key_pem.as_bytes(),
+        true,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
+    tokio::spawn(async move {
+        let _ =
+            node_channel::run(listener, tls_config, NodeRegistry::new(), None, shutdown_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg).await;
+    write_message(&mut stream, &register_message(&certs)).await;
+    use tokio::io::AsyncReadExt;
+    let mut one = [0u8; 1];
+    let read_res = tokio::time::timeout(Duration::from_millis(800), stream.read(&mut one)).await;
+    let dropped = !matches!(read_res, Ok(Ok(n)) if n > 0);
+    assert!(
+        dropped,
+        "registration without DB must be rejected (connection dropped), got {read_res:?}"
+    );
+
+    let _ = shutdown_tx.send(());
 }

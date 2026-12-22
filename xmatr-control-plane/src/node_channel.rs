@@ -178,26 +178,33 @@ async fn handle_connection(
 
     // B3: an explicitly revoked node (nodes.revoked_at set out-of-band by an
     // operator) must not be admitted, even with a valid, unexpired cert. Fail
-    // closed: if the revocation check itself errors, reject rather than admit.
-    if let Some(pool) = &db {
-        match nodes::get_revoked_at(pool, &node_info.node_id).await {
-            Ok(Some(revoked_at)) => {
-                warn!(
-                    node_id = %node_info.node_id,
-                    revoked_at = %revoked_at,
-                    "security: registration rejected (node is revoked)"
-                );
-                return Err(Error::Protocol("node is revoked".into()));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(
-                    node_id = %node_info.node_id,
-                    error = %e,
-                    "security: revocation check failed; rejecting registration"
-                );
-                return Err(Error::Protocol("revocation check failed".into()));
-            }
+    // closed: without a DB the revocation state cannot be verified, so the
+    // registration is rejected rather than admitted; a check error also
+    // rejects rather than admitting.
+    let pool = db.as_ref().ok_or_else(|| {
+        warn!(
+            node_id = %node_info.node_id,
+            "security: registration rejected (revocation check unavailable: no DB)"
+        );
+        Error::Protocol("revocation check unavailable".into())
+    })?;
+    match nodes::get_revoked_at(pool, &node_info.node_id).await {
+        Ok(Some(revoked_at)) => {
+            warn!(
+                node_id = %node_info.node_id,
+                revoked_at = %revoked_at,
+                "security: registration rejected (node is revoked)"
+            );
+            return Err(Error::Protocol("node is revoked".into()));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            warn!(
+                node_id = %node_info.node_id,
+                error = %e,
+                "security: revocation check failed; rejecting registration"
+            );
+            return Err(Error::Protocol("revocation check failed".into()));
         }
     }
 

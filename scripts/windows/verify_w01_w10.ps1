@@ -200,7 +200,7 @@ try {
 }
 '@
 $r = Invoke-Probe -TaskId 'w03-b' -Command $w03b
-# Let A exit on its own so TaskProcess::Drop cleans its temp dir (B-WP4-6).
+# Let A exit on its own so TaskProcess::Drop cleans its temp dir.
 # Force-killing A would skip Drop, leaving w03-a behind and tripping W-10.
 $aExited = $false
 try {
@@ -302,7 +302,7 @@ Add-Result 'W-06b' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
 
 # ---------------------------------------------------------------------------
 # W-07  Wall-clock duration cap: watchdog kills the job with exit 103
-#       independent of PerJobUserTimeLimit (B-WP4-3). CPU-rate cap is applied
+#       independent of PerJobUserTimeLimit. CPU-rate cap is applied
 #       but asserted manually.
 # ---------------------------------------------------------------------------
 $limits7 = '{"max_duration_seconds":2}'

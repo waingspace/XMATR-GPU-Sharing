@@ -177,7 +177,7 @@ yet semantically modeled. Known deferrals tracked for later work packages:
 ### Verification status (WP-5)
 
 What is verified locally on `aarch64-apple-darwin` vs. what still requires an
-A2000 Windows node (tracked as DEV-38):
+A2000 Windows node (run on a real Windows node):
 
 | Area | Local (macOS) | A2000 node required |
 | :--- | :--- | :--- |
@@ -185,9 +185,9 @@ A2000 Windows node (tracked as DEV-38):
 | `xmatr-sdk` tests (incl. cross-language manifest verify, `verify_ssl=False` rejected) | pass | — |
 | E2E submit → verify → execute → report (`scripts/e2e_wp5.py`) | pass | — |
 | Template runtime command execution | pass (CPU fallback for `gpu.benchmark.v1`; Pillow transform for `image.transform.v1`) | — |
-| `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (DEV-38) |
-| `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (DEV-38) |
-| Real GPU throughput metrics from `gpu.benchmark.v1` | not available (`gpu_available: false`) | required (DEV-38) |
+| `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (Windows node) |
+| `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (Windows node) |
+| Real GPU throughput metrics from `gpu.benchmark.v1` | not available (`gpu_available: false`) | required (Windows node) |
 
 ## Contributing
 

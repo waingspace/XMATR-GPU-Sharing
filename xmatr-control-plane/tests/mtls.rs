@@ -14,11 +14,18 @@ use common::{
     signed_register_for, write_message,
 };
 
+/// Spawn the mTLS node channel backed by a throwaway Postgres schema. Registration
+/// fails closed without a DB (revocation check cannot run), so every channel
+/// test needs one. Returns `None` (causing the caller to skip) when
+/// `XMATR_TEST_DATABASE_URL` is unset. The caller must call `db.teardown()` to
+/// drop the schema.
 async fn spawn_channel(
     certs: &common::TestCerts,
     require_client: bool,
     registry: NodeRegistry,
-) -> (std::net::SocketAddr, broadcast::Sender<()>) {
+) -> Option<(std::net::SocketAddr, broadcast::Sender<()>, common::TestDb)> {
+    let base_url = common::test_database_url()?;
+    let db = common::TestDb::new(&base_url).await;
     tls::install_default_provider();
     let tls_config = tls::build_server_config(
         certs.ca_pem.as_bytes(),
@@ -30,11 +37,12 @@ async fn spawn_channel(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
+    let pool = db.pool.clone();
     tokio::spawn(async move {
-        let _ = node_channel::run(listener, tls_config, registry, None, shutdown_rx).await;
+        let _ = node_channel::run(listener, tls_config, registry, Some(pool), shutdown_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    (addr, shutdown_tx)
+    Some((addr, shutdown_tx, db))
 }
 
 /// Poll `f` until it returns true or the timeout elapses; asserts success.
@@ -57,7 +65,9 @@ where
 async fn mtls_accepts_valid_client_and_registers_node() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -75,6 +85,8 @@ async fn mtls_accepts_valid_client_and_registers_node() {
     assert_eq!(nodes.len(), 1, "node should be registered");
     assert_eq!(nodes[0].id, certs.identity.node_id);
     assert!(nodes[0].online);
+
+    db.teardown().await;
 }
 
 /// Assert that a connected peer is rejected: it never registers, and any
@@ -118,17 +130,23 @@ async fn assert_rejected(
 async fn mtls_rejects_client_without_certificate() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config_no_auth(certs.ca_pem.as_bytes()).unwrap();
     assert_rejected(addr, client_cfg, registry, &certs).await;
+
+    db.teardown().await;
 }
 
 #[tokio::test]
 async fn mtls_rejects_foreign_ca_client() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let (foreign_cert, foreign_key) = make_foreign_client();
     let client_cfg = tls::build_client_config(
@@ -138,13 +156,17 @@ async fn mtls_rejects_foreign_ca_client() {
     )
     .unwrap();
     assert_rejected(addr, client_cfg, registry, &certs).await;
+
+    db.teardown().await;
 }
 
 #[tokio::test]
 async fn register_rejects_mismatched_cert_fingerprint() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -173,6 +195,8 @@ async fn register_rejects_mismatched_cert_fingerprint() {
         nodes.is_empty(),
         "node with mismatched fingerprint must not register"
     );
+
+    db.teardown().await;
 }
 
 #[tokio::test]
@@ -181,7 +205,9 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
 
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -206,6 +232,8 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
         MessageBody::LeaseAssign(l) => assert_eq!(l.task_id, "task-abc"),
         other => panic!("expected LEASE_ASSIGN, got {other:?}"),
     }
+
+    db.teardown().await;
 }
 
 /// A peer with a valid CA-signed certificate (CN bound to its own identity)
@@ -214,7 +242,9 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
 async fn register_rejects_forged_node_id() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -237,6 +267,8 @@ async fn register_rejects_forged_node_id() {
         registry.list().await.is_empty(),
         "forged node_id must not register"
     );
+
+    db.teardown().await;
 }
 
 /// A registration whose ed25519 signature does not verify against the public
@@ -245,7 +277,9 @@ async fn register_rejects_forged_node_id() {
 async fn register_rejects_bad_signature() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -266,6 +300,8 @@ async fn register_rejects_bad_signature() {
         registry.list().await.is_empty(),
         "bad signature must not register"
     );
+
+    db.teardown().await;
 }
 
 /// A declared cert serial that does not match the peer cert must be rejected
@@ -274,7 +310,9 @@ async fn register_rejects_bad_signature() {
 async fn register_rejects_mismatched_cert_serial() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -295,6 +333,8 @@ async fn register_rejects_mismatched_cert_serial() {
         registry.list().await.is_empty(),
         "mismatched cert serial must not register"
     );
+
+    db.teardown().await;
 }
 
 /// A different certificate fingerprint must not be able to hijack an already
@@ -306,7 +346,9 @@ async fn register_rejects_mismatched_cert_serial() {
 async fn register_rejects_different_fingerprint_for_same_node_id() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     // Register the legitimate node first (cert #1).
     let client_cfg = tls::build_client_config(
@@ -354,6 +396,8 @@ async fn register_rejects_different_fingerprint_for_same_node_id() {
     assert_eq!(nodes.len(), 1, "attacker must not replace the node");
     assert_eq!(nodes[0].id, certs.identity.node_id);
     assert!(nodes[0].online, "original node must stay online");
+
+    db.teardown().await;
 }
 
 /// When a node reconnects, the stale connection dropping must not take the
@@ -362,7 +406,9 @@ async fn register_rejects_different_fingerprint_for_same_node_id() {
 async fn stale_connection_drop_keeps_reconnected_node_online() {
     let certs = make_certs();
     let registry = NodeRegistry::new();
-    let (addr, _shutdown) = spawn_channel(&certs, true, registry.clone()).await;
+    let Some((addr, _shutdown, db)) = spawn_channel(&certs, true, registry.clone()).await else {
+        return;
+    };
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -417,4 +463,6 @@ async fn stale_connection_drop_keeps_reconnected_node_online() {
         }
     })
     .await;
+
+    db.teardown().await;
 }

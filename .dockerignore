@@ -1,6 +1,7 @@
-# Build artifacts
-target
-**/target
+# Build artifacts. Anchor to the workspace root only: a vendored crate (e.g.
+# `cc`) ships its own `src/target/` dir, and `**/target` would strip it and
+# break the build.
+/target
 __pycache__
 *.pyc
 .pytest_cache

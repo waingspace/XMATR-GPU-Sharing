@@ -16,8 +16,7 @@ own control-plane process stays alive after the health check passes (so a stale
 foreign service answering on the same port can never produce a false PASS).
 
 This proves the parts of the path that run on macOS. The Win32 supervisor
-execution path (8091 mTLS, WFP, CUDA) still requires an A2000 node — see
-DEV-38; this script does not claim that path passed.
+execution path (8091 mTLS, WFP, CUDA) still requires a real Windows node; this script does not claim that path passed.
 """
 
 from __future__ import annotations

@@ -27,6 +27,11 @@ S3 API (9000) binds to `XMATR_API_HOST`.
 
 ### Production notes
 
+- **External components, not shipped here**: a front-proxy / load balancer for
+  TLS termination and traffic draining (event 1), and a scheduled backup job for
+  Postgres / object-store snapshots (event 8) are operated with your own
+  infrastructure. This repo provides the `docker compose` stack only; bring your
+  own proxy and backup tooling.
 - **`POSTGRES_PASSWORD` is interpolated into a PostgreSQL URL** (S8). Avoid
   URL-reserved characters (`@` `:` `/` `?` `#` `&`) in the password, or
   percent-encode them — otherwise `DATABASE_URL` parses incorrectly and the
@@ -46,9 +51,9 @@ certificate from your real CA and place it at the same paths.
 
 > Node client-cert issuance with a full-length node_id CN exceeds the X.520
 > 64-char ub-common-name limit that the `openssl` CLI enforces. The production
-> node-cert signing flow issues certs programmatically without that CLI limit;
-> `gen_certs.sh`'s sample node cert uses a short placeholder CN and is for local
-> smoke tests only.
+> node-cert signing flow (programmatically issuing certs with the full-length
+> node_id CN, bypassing that CLI limit) is **not yet implemented**; `gen_certs.sh`
+> issues only a short placeholder-CN sample cert for local smoke tests.
 
 ### WFP rule audit (Windows nodes)
 

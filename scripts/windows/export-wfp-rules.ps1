@@ -9,7 +9,7 @@
   via `netsh wfp show state`, extracts every filter in that sublayer, and writes
   a JSON + CSV audit artifact plus a summary of policy invariants.
 
-  Audit invariants checked (matches wfp.rs B-WP4-2 guarantees):
+  Audit invariants checked (matches the supervisor's WFP policy guarantees):
     * every XMATR filter carries an FWPM_CONDITION_ALE_USER_ID condition
       (filters are scoped to a task SID, never machine-wide);
     * every PERMIT filter also carries FWPM_CONDITION_IP_REMOTE_ADDRESS and
@@ -50,20 +50,26 @@ $ErrorActionPreference = "Stop"
 # xmatr-node/src/supervisor/wfp.rs). Filters outside this sublayer are ignored.
 $XmatrSublayer = "{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}"
 
-# Canonical symbolic names -> SDK GUIDs. netsh may emit either form; normalize
+# Canonical symbolic names -> SDK GUIDs (from windows-sys
+# Win32::NetworkManagement::WindowsFilteringPlatform, verified against the
+# upstream FWPM_CONDITION_* constants). netsh may emit either form; normalize
 # so the invariant checks never silently pass on a GUID-vs-symbol mismatch.
 $ConditionMap = [ordered]@{
-    "FWPM_CONDITION_ALE_USER_ID"       = "{1F3232CF-D472-4E4B-9445-2855E84238E5}"
-    "FWPM_CONDITION_IP_REMOTE_ADDRESS" = "{B0EE3C35-2674-43C5-AA48-997674137915}"
-    "FWPM_CONDITION_IP_REMOTE_PORT"    = "{C956D824-3270-4834-9435-3270EE368F60}"
+    "FWPM_CONDITION_ALE_USER_ID"       = "{AF043A0A-B34D-4F86-979C-C90371AF6E66}"
+    "FWPM_CONDITION_IP_REMOTE_ADDRESS" = "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}"
+    "FWPM_CONDITION_IP_REMOTE_PORT"    = "{C35A604D-D22B-4E1A-91B4-68F674EE674B}"
 }
 
 function Normalize-FieldKey {
     param([string]$Key)
     if ([string]::IsNullOrWhiteSpace($Key)) { return "" }
-    $k = $Key.Trim()
+    # Trim whitespace and surrounding braces (netsh emits both `{GUID}` and
+    # `GUID`), then compare case-insensitively against the symbolic name and
+    # the canonical GUID.
+    $k = $Key.Trim().TrimStart('{').TrimEnd('}')
     foreach ($sym in $ConditionMap.Keys) {
-        if ($k -ieq $sym -or $k -ieq $ConditionMap[$sym]) { return $sym }
+        $guid = $ConditionMap[$sym].TrimStart('{').TrimEnd('}')
+        if ($k -ieq $sym -or $k -ieq $guid) { return $sym }
     }
     return $k.ToUpperInvariant()
 }

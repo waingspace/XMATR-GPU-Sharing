@@ -113,17 +113,32 @@ async fn main() -> Result<()> {
 
     let tls_config = build_tls(&cfg)?;
 
-    let nc_registry = registry.clone();
-    let nc_db = state.db.clone();
-    let nc_shutdown = shutdown_tx.subscribe();
-    let nc_listener = TcpListener::bind(&cfg.node_channel_addr).await?;
-    tokio::spawn(async move {
-        if let Err(e) =
-            node_channel::run(nc_listener, tls_config, nc_registry, nc_db, nc_shutdown).await
-        {
-            error!(error = %e, "node channel exited");
-        }
-    });
+    // B3 fail-closed: the mTLS node channel must verify nodes.revoked_at before
+    // admitting a registration. Without a DB that check cannot run, so 8091 is
+    // not started at all when PostgreSQL is unavailable — the API still serves
+    // health/readiness, but no node can register until the DB is back and the
+    // process is restarted. (handle_connection independently rejects if db is
+    // None, as defense in depth.)
+    if let Some(nc_db) = state.db.clone() {
+        let nc_registry = registry.clone();
+        let nc_shutdown = shutdown_tx.subscribe();
+        let nc_listener = TcpListener::bind(&cfg.node_channel_addr).await?;
+        tokio::spawn(async move {
+            if let Err(e) = node_channel::run(
+                nc_listener,
+                tls_config,
+                nc_registry,
+                Some(nc_db),
+                nc_shutdown,
+            )
+            .await
+            {
+                error!(error = %e, "node channel exited");
+            }
+        });
+    } else {
+        error!("node channel (8091) not started: PostgreSQL unavailable; revocation checks cannot run (fail-closed). Fix DATABASE_URL and restart.");
+    }
 
     let sched = Scheduler::new(queue, registry.clone());
     let sched_shutdown = shutdown_tx.subscribe();

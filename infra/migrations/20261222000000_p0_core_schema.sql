@@ -1,5 +1,5 @@
 -- XMATR P0 core schema (WP-2: database schema migration).
--- Source of truth: docs/09-数据模型数据库与数据生命周期方案.md 附录 A.
+-- Defines the core tables (nodes, tasks, task_attempts) and indexes.
 --
 -- Idempotent: every CREATE uses IF NOT EXISTS so the file can be applied
 -- repeatedly (e.g. re-run by hand or by sqlx after a partial apply) without

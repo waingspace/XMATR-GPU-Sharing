@@ -5,7 +5,7 @@
 #
 # TODO(WP-6): production node-cert issuance must run through the real CA with
 # CA:FALSE enforced, random 128-bit serials, and the node's ed25519 public key
-# embedded in the cert CN (== node_id, 01 附录 B). This dev script is a stand-in
+# embedded in the cert CN (== node_id). This dev script is a stand-in
 # for local smoke tests only; do not use its CA in production.
 set -euo pipefail
 
@@ -89,6 +89,18 @@ openssl x509 -req -in "$TMP/node.csr" -CA "$OUT/ca.crt" -CAkey "$OUT/ca.key" \
   -set_serial "$(random_serial)" -out "$OUT/node.crt" -days 825 -sha256 \
   -extfile "$TMP/node.cnf" -extensions v3_req
 echo "wrote $OUT/node.key $OUT/node.crt (CN=$NODE_ID)"
+
+# --- permissions ------------------------------------------------------------
+# The api container runs as non-root uid 10001 (see Dockerfile). server.key is
+# bind-mounted into the container, so it must be readable by uid 10001 without
+# being world-readable (never 0644): group 10001 + mode 0640. ca.key and
+# node.key are never mounted into the control plane (compose binds only
+# ca.crt / server.crt / server.key); lock them to 0600. `chgrp 10001` may be a
+# no-op on hosts without that GID (e.g. macOS dev, where Docker Desktop maps
+# bind-mount ownership); on Linux deployments create group 10001 first.
+chgrp 10001 "$OUT/server.key" 2>/dev/null || true
+chmod 0640 "$OUT/server.key"
+chmod 0600 "$OUT/ca.key" "$OUT/node.key" 2>/dev/null || true
 
 echo
 echo "done. Configure XMATR_CA_CERT=$OUT/ca.crt XMATR_SERVER_CERT=$OUT/server.crt XMATR_SERVER_KEY=$OUT/server.key"

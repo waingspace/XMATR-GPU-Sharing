@@ -5,7 +5,7 @@ Reads params from ``XMATR_PARAMS`` (JSON) and writes ``report.json`` into
 
 This skeleton runs a CPU throughput probe so the submit→verify→execute→report
 path can be exercised on any machine. Real CUDA device metrics require an
-A2000-class node supervised by the WP-4 isolation runtime (DEV-38); when a GPU
+A2000-class node supervised by the WP-4 isolation runtime; when a GPU
 is unavailable the report sets ``gpu_available: false`` and records a CPU
 baseline instead.
 """
@@ -69,7 +69,7 @@ def main() -> int:
         "cpu_baseline": metrics,
         "note": (
             "CPU fallback measurement. Real GPU throughput requires an A2000 "
-            "node under the WP-4 isolation runtime (DEV-38)."
+            "node under the WP-4 isolation runtime."
             if not gpu_available
             else "GPU metrics reported by the node runtime."
         ),
