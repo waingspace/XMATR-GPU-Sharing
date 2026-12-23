@@ -114,6 +114,28 @@ them locally, point the variable at a throwaway database:
 XMATR_TEST_DATABASE_URL=postgres://xmatr:xmatr@127.0.0.1:5432/xmatr cargo test
 ```
 
+### Database migrations
+
+Schema migrations live in `infra/migrations/` and are applied automatically on
+boot by `sqlx` (versions are recorded in `_sqlx_migrations`). The P0 schema is
+idempotent — every object uses `IF NOT EXISTS` — so re-applying is a no-op.
+
+Discipline:
+
+- **Append-only after the first persistent deploy.** Once a migration file has
+  run against a persistent database, do not edit it. `sqlx` checksum-verifies
+  applied versions, so editing an applied migration makes the control plane
+  fail-fast at boot with a checksum mismatch until the database is rebuilt or
+  `_sqlx_migrations` is reset. Put subsequent changes in a **new** timestamped
+  file (`infra/migrations/<YYYYMMDDHHMMSS>_<name>.sql`).
+- **`IF NOT EXISTS` does not fix drift.** It only skips objects that do not
+  exist yet; an object that already exists with a different definition is
+  silently left alone. To change an existing object, add a new migration that
+  `ALTER`s it — never repoint an existing `CREATE`.
+- A regression suite (`tests/sql_schema.rs`, gated on `XMATR_TEST_DATABASE_URL`)
+  verifies the eight core tables, idempotent re-runs, and the single-active-lease
+  invariant (`uq_attempts_single_active`, including `VERIFYING`).
+
 ### Running the control plane locally
 
 For a quick local run, bring up only the data-plane dependencies and run the
