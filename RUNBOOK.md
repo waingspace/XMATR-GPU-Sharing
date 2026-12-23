@@ -61,11 +61,13 @@ Desktop, bind-mount ownership is mapped to the container process, so the key is
 readable once group 10001 exists; on Linux the host group assignment is what
 the container sees.
 
-> Node client-cert issuance with a full-length node_id CN exceeds the X.520
-> 64-char ub-common-name limit that the `openssl` CLI enforces. The production
-> node-cert signing flow (programmatically issuing certs with the full-length
-> node_id CN, bypassing that CLI limit) is **not yet implemented**; `gen_certs.sh`
-> issues only a short placeholder-CN sample cert for local smoke tests.
+> Node client-cert issuance with a full-length `node_id` CN
+> (`node-ed25519-pubkey-` + 64 hex = 84 chars) exceeds the X.520 64-char
+> `ub-common-name` limit the `openssl` CLI enforces, so `gen_certs.sh` issues the
+> node cert through the `xmatr-certgen` binary (rcgen) instead. The resulting
+> cert carries the full `node_id` CN and `clientAuth` EKU and is accepted by
+> `NODE_REGISTER`. This covers local/dev issuance only; production signing from a
+> real CA is out of scope for this script.
 
 ### WFP rule audit (Windows nodes)
 

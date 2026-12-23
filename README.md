@@ -147,6 +147,26 @@ curl -s http://127.0.0.1:8090/health
 curl -s http://127.0.0.1:8090/health/ready
 ```
 
+### Registering a node locally (smoke)
+
+`gen_certs.sh` also writes a sample node identity (`certs/node-identity.key`,
+PKCS#8 DER) and a node client cert (`certs/node.crt` / `certs/node.key`) whose
+CN is the full-length `node_id` the control plane binds to. With the control
+plane running and `DATABASE_URL` configured, a node can register against it:
+
+```sh
+./scripts/gen_certs.sh                 # writes certs/{ca,server,node}.{crt,key} + node-identity.key
+cargo run -p xmatr-control-plane       # terminal 1
+XMATR_CA_CERT=certs/ca.crt \
+XMATR_SECRETS_DIR=certs \
+  cargo run -p xmatr-node               # terminal 2 — connects on 8091 and registers
+```
+
+The mTLS channel rejects the connection unless the cert CN equals the node's
+`node_id`, the cert carries `clientAuth`, and the `NODE_REGISTER` signature
+verifies against the ed25519 public key embedded in `node_id` — all satisfied by
+the certs `gen_certs.sh` produces.
+
 Configuration is read from environment variables (see `.env.example` for the
 compose stack and `xmatr-control-plane/.env.example` for the binary).
 
@@ -183,8 +203,11 @@ yet semantically modeled. Known deferrals tracked for later work packages:
   templates ship under `templates/` and the `xmatr-sdk` Python client verifies
   their signatures cross-language.
 - **S6 / WP-6**: `scripts/gen_certs.sh` enforces `CA:FALSE` and random serials on
-  leaf certs for local dev; production node-cert issuance (real CA, ed25519
-  `node_id` bound to cert CN) is hardened in WP-6.
+  leaf certs for local dev, and now issues the node client cert through the
+  `xmatr-certgen` binary (rcgen) so its CN can be the full-length `node_id`
+  (`node-ed25519-pubkey-` + 64 hex = 84 chars) that `NODE_REGISTER` requires —
+  the `openssl` CLI cannot issue it because X.520 caps `ub-common-name` at 64.
+  Production issuance from a real CA remains out of scope for this dev script.
 
 ### Verification status (WP-5)
 

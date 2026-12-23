@@ -51,7 +51,21 @@ pub async fn run(
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(e) = handle_connection(stream, acceptor, registry, db).await {
-                        debug!(peer = %peer, error = %e, "node connection ended");
+                        // Connection-level security events (08): a failed TLS
+                        // handshake or a read timeout is anomalous for an
+                        // authenticated node channel and is logged at warn.
+                        // Normal disconnects stay at debug. The raw error body
+                        // is intentionally not echoed for the warn cases, to
+                        // avoid logging any peer-supplied material.
+                        match &e {
+                            Error::Tls(_) => {
+                                warn!(peer = %peer, "node connection ended: TLS handshake failed")
+                            }
+                            Error::Protocol(msg) if msg.contains("read timed out") => {
+                                warn!(peer = %peer, "node connection ended: read timed out")
+                            }
+                            _ => debug!(peer = %peer, error = %e, "node connection ended"),
+                        }
                     }
                 });
             }

@@ -1,0 +1,24 @@
+[package]
+name = "xmatr-certgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Issue XMATR dev CA, control-plane server, and node client certs with rcgen (no openssl 64-char CN limit)."
+
+[lib]
+name = "xmatr_certgen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xmatr-certgen"
+path = "src/main.rs"
+
+[dependencies]
+xmatr-protocol = { path = "../xmatr-protocol" }
+rcgen = { version = "0.13", features = ["x509-parser"] }
+ring = "0.17"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+time = "0.3"

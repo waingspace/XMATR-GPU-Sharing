@@ -1,106 +1,61 @@
 #!/usr/bin/env bash
-# Generate a local CA, the control-plane server cert (8091 mTLS), and a sample
-# node client cert for development. All *leaf* certs are issued with
-# basicConstraints=critical,CA:FALSE and a random serial number (S6).
+# Generate a local CA, the control-plane server cert (8091 mTLS), and a node
+# client cert whose CN equals the full-length node_id
+# (`node-ed25519-pubkey-` + 64 hex = 84 chars).
 #
-# TODO(WP-6): production node-cert issuance must run through the real CA with
-# CA:FALSE enforced, random 128-bit serials, and the node's ed25519 public key
-# embedded in the cert CN (== node_id). This dev script is a stand-in
-# for local smoke tests only; do not use its CA in production.
+# Issuance is performed by the `xmatr-certgen` binary (rcgen), NOT the openssl
+# CLI: X.520 caps ub-common-name at 64 characters and openssl enforces that
+# limit, so it cannot issue a cert whose CN is a real node_id. rcgen writes
+# the CN at any length and the control plane (rustls/x509-parser) reads it
+# back, so the produced node cert is accepted by NODE_REGISTER (B1: CN ==
+# node_id). A fresh node identity is generated and written to
+# `$OUT/node-identity.key` (PKCS#8 DER) unless --node-id is supplied.
+#
+# Usage:
+#   ./scripts/gen_certs.sh [OUT_DIR] [NODE_ID]
+#
+# Dev/smoke only: do not use this CA in production. Leaf certs are issued with
+# basicConstraints=critical,CA:FALSE, the appropriate EKU, and a random serial.
 set -euo pipefail
 
 OUT="${1:-certs}"
+NODE_ID_ARG="${2:-}"
+
+# Resolve the repo root from this script's location so `cargo` finds the
+# workspace regardless of where the script is invoked from.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 mkdir -p "$OUT"
-TMP="$OUT/.gen$$.tmp"
-mkdir -p "$TMP"
-trap 'rm -rf "$TMP"' EXIT
+OUT_ABS="$(cd "$OUT" && pwd)"
 
-# Random 64-bit serial (hex) for each issued leaf cert (S6).
-random_serial() { printf '0x%s' "$(openssl rand -hex 8)"; }
-
-# --- CA ---
-if [ ! -f "$OUT/ca.key" ]; then
-  openssl genrsa -out "$OUT/ca.key" 2048
-  cat > "$TMP/ca.cnf" <<'EOF'
-[req]
-distinguished_name = dn
-x509_extensions = v3_ca
-prompt = no
-string_mask = utf8only
-[dn]
-CN = XMATR Dev CA
-[v3_ca]
-basicConstraints = critical, CA:TRUE
-keyUsage = critical, keyCertSign, cRLSign
-EOF
-  openssl req -x509 -new -nodes -key "$OUT/ca.key" -sha256 -days 3650 \
-    -config "$TMP/ca.cnf" -out "$OUT/ca.crt"
-  echo "wrote $OUT/ca.key $OUT/ca.crt"
-else
-  echo "reusing existing $OUT/ca.key"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: 'cargo' not found on PATH" >&2
+  echo "  xmatr-certgen (which issues the node cert with an 84-char CN) is a" >&2
+  echo "  Rust binary in this repo. Install the Rust toolchain" >&2
+  echo "  (rust-toolchain.toml pins 1.89), then re-run this script." >&2
+  exit 1
 fi
 
-# --- server cert (8091 listener) ---
-openssl genrsa -out "$OUT/server.key" 2048
-cat > "$TMP/server.cnf" <<'EOF'
-[req]
-distinguished_name = dn
-req_extensions = v3_req
-prompt = no
-string_mask = utf8only
-[dn]
-CN = xmatr-control
-[v3_req]
-basicConstraints = critical, CA:FALSE
-keyUsage = critical, digitalSignature, keyEncipherment
-extendedKeyUsage = serverAuth
-subjectAltName = IP:127.0.0.1, DNS:localhost
-EOF
-openssl req -new -key "$OUT/server.key" -config "$TMP/server.cnf" -out "$TMP/server.csr"
-openssl x509 -req -in "$TMP/server.csr" -CA "$OUT/ca.crt" -CAkey "$OUT/ca.key" \
-  -set_serial "$(random_serial)" -out "$OUT/server.crt" -days 825 -sha256 \
-  -extfile "$TMP/server.cnf" -extensions v3_req
-echo "wrote $OUT/server.key $OUT/server.crt"
+CERTGEN_ARGS=("$OUT_ABS")
+if [ -n "$NODE_ID_ARG" ]; then
+  CERTGEN_ARGS+=("--node-id" "$NODE_ID_ARG")
+fi
 
-# --- sample node client cert (CN must equal node_id in real deployments) ---
-# NOTE on CN length: a real node_id is `node-ed25519-pubkey-` + 64 hex chars
-# (84 chars), which exceeds X.520's 64-char ub-common-name upper bound. The
-# rustls/rcgen stack parses such CNs fine, but the openssl CLI enforces the
-# limit and refuses to issue one. The sample below uses a short placeholder;
-# production node cert issuance with the full-length node_id CN is handled by
-# the WP-6 signing flow (TODO(WP-6)). Pass a custom CN ($2) of <=64 chars here.
-NODE_ID="${2:-node-ed25519-pubkey-dev-sample-0001}"
-openssl genrsa -out "$OUT/node.key" 2048
-cat > "$TMP/node.cnf" <<EOF
-[req]
-distinguished_name = dn
-req_extensions = v3_req
-prompt = no
-string_mask = utf8only
-[dn]
-CN = $NODE_ID
-[v3_req]
-basicConstraints = critical, CA:FALSE
-keyUsage = critical, digitalSignature
-extendedKeyUsage = clientAuth
-EOF
-openssl req -new -key "$OUT/node.key" -config "$TMP/node.cnf" -out "$TMP/node.csr"
-openssl x509 -req -in "$TMP/node.csr" -CA "$OUT/ca.crt" -CAkey "$OUT/ca.key" \
-  -set_serial "$(random_serial)" -out "$OUT/node.crt" -days 825 -sha256 \
-  -extfile "$TMP/node.cnf" -extensions v3_req
-echo "wrote $OUT/node.key $OUT/node.crt (CN=$NODE_ID)"
+cd "$REPO_ROOT"
+cargo run --quiet -p xmatr-certgen -- "${CERTGEN_ARGS[@]}"
 
 # --- permissions ------------------------------------------------------------
 # The api container runs as non-root uid 10001 (see Dockerfile). server.key is
 # bind-mounted into the container, so it must be readable by uid 10001 without
-# being world-readable (never 0644): group 10001 + mode 0640. ca.key and
-# node.key are never mounted into the control plane (compose binds only
-# ca.crt / server.crt / server.key); lock them to 0600.
+# being world-readable (never 0644): group 10001 + mode 0640. ca.key,
+# node.key and node-identity.key are never mounted into the control plane; lock
+# them to 0600.
 #
 # Fail loud on chgrp: a regular Linux user leaves server.key at <caller>:1000
 # 0640, which uid 10001 in the container CANNOT read. Do NOT fall back to 0644.
-if ! chgrp 10001 "$OUT/server.key" 2>/dev/null; then
-  echo "error: cannot assign group 10001 to $OUT/server.key" >&2
+if ! chgrp 10001 "$OUT_ABS/server.key" 2>/dev/null; then
+  echo "error: cannot assign group 10001 to $OUT_ABS/server.key" >&2
   echo "  The api container runs as uid 10001 and reads the bind-mounted" >&2
   echo "  server.key at 0640, group 10001. It must NOT be 0644 (world-readable)." >&2
   echo "  Fix (pick one), then re-run:" >&2
@@ -109,8 +64,9 @@ if ! chgrp 10001 "$OUT/server.key" 2>/dev/null; then
   echo "    sudo dscl . -create /Groups/xmatr gid 10001   # macOS" >&2
   exit 1
 fi
-chmod 0640 "$OUT/server.key"
-chmod 0600 "$OUT/ca.key" "$OUT/node.key"
+chmod 0640 "$OUT_ABS/server.key"
+chmod 0600 "$OUT_ABS/ca.key" "$OUT_ABS/node.key" 2>/dev/null || true
+[ -f "$OUT_ABS/node-identity.key" ] && chmod 0600 "$OUT_ABS/node-identity.key" || true
 
 echo
-echo "done. Configure XMATR_CA_CERT=$OUT/ca.crt XMATR_SERVER_CERT=$OUT/server.crt XMATR_SERVER_KEY=$OUT/server.key"
+echo "done. Configure XMATR_CA_CERT=$OUT_ABS/ca.crt XMATR_SERVER_CERT=$OUT_ABS/server.crt XMATR_SERVER_KEY=$OUT_ABS/server.key"

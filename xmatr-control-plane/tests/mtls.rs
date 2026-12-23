@@ -41,7 +41,12 @@ async fn spawn_channel(
     tokio::spawn(async move {
         let _ = node_channel::run(listener, tls_config, registry, Some(pool), shutdown_rx).await;
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait until the spawned task is actually accepting connections, instead
+    // of a fixed startup sleep.
+    wait_until(Duration::from_secs(2), || async move {
+        tokio::net::TcpStream::connect(addr).await.is_ok()
+    })
+    .await;
     Some((addr, shutdown_tx, db))
 }
 
@@ -59,6 +64,24 @@ where
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("condition not met within {timeout:?}");
+}
+
+/// Poll `f` for up to `window`; panic immediately if it ever returns true (the
+/// forbidden state), and pass once the whole window elapses without it. This
+/// replaces a fixed `sleep` + single post-check for "must never happen"
+/// assertions (e.g. a rejected peer must not appear in the registry): it fails
+/// fast on a real regression and is not racy against the server's processing
+/// time the way a single check after a fixed delay is.
+async fn assert_never<F, Fut>(window: Duration, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let start = std::time::Instant::now();
+    while start.elapsed() < window {
+        assert!(!f().await, "forbidden state observed within {window:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -80,7 +103,14 @@ async fn mtls_accepts_valid_client_and_registers_node() {
     write_message(&mut stream, &register_message(&certs)).await;
 
     // The server must have recorded the node after NODE_REGISTER.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_until(Duration::from_secs(3), || {
+        let registry = registry.clone();
+        async move {
+            let nodes = registry.list().await;
+            nodes.len() == 1 && nodes[0].online
+        }
+    })
+    .await;
     let nodes = registry.list().await;
     assert_eq!(nodes.len(), 1, "node should be registered");
     assert_eq!(nodes[0].id, certs.identity.node_id);
@@ -119,7 +149,11 @@ async fn assert_rejected(
     }
     assert!(!usable, "rejected peer must not be able to use the channel");
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        async move { !registry.list().await.is_empty() }
+    })
+    .await;
     assert!(
         registry.list().await.is_empty(),
         "rejected peer must not appear in the registry"
@@ -189,7 +223,11 @@ async fn register_rejects_mismatched_cert_fingerprint() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        async move { !registry.list().await.is_empty() }
+    })
+    .await;
     let nodes = registry.list().await;
     assert!(
         nodes.is_empty(),
@@ -217,7 +255,12 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg).await;
     write_message(&mut stream, &register_message(&certs)).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait until the node is registered and online before injecting the lease.
+    wait_until(Duration::from_secs(3), || {
+        let registry = registry.clone();
+        async move { registry.list().await.iter().any(|n| n.online) }
+    })
+    .await;
 
     // Inject a lease directly via the registry (as the scheduler would).
     let node_id = certs.identity.node_id.clone();
@@ -262,7 +305,11 @@ async fn register_rejects_forged_node_id() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        async move { !registry.list().await.is_empty() }
+    })
+    .await;
     assert!(
         registry.list().await.is_empty(),
         "forged node_id must not register"
@@ -295,7 +342,11 @@ async fn register_rejects_bad_signature() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        async move { !registry.list().await.is_empty() }
+    })
+    .await;
     assert!(
         registry.list().await.is_empty(),
         "bad signature must not register"
@@ -328,7 +379,11 @@ async fn register_rejects_mismatched_cert_serial() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        async move { !registry.list().await.is_empty() }
+    })
+    .await;
     assert!(
         registry.list().await.is_empty(),
         "mismatched cert serial must not register"
@@ -391,7 +446,16 @@ async fn register_rejects_different_fingerprint_for_same_node_id() {
     .await;
 
     // The original node must remain registered and online; cert #2 is rejected.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let node_id = certs.identity.node_id.clone();
+    assert_never(Duration::from_millis(500), || {
+        let registry = registry.clone();
+        let node_id = node_id.clone();
+        async move {
+            let nodes = registry.list().await;
+            !(nodes.len() == 1 && nodes[0].id == node_id && nodes[0].online)
+        }
+    })
+    .await;
     let nodes = registry.list().await;
     assert_eq!(nodes.len(), 1, "attacker must not replace the node");
     assert_eq!(nodes[0].id, certs.identity.node_id);
