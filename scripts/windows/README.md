@@ -57,6 +57,11 @@ S3 / S5 / S7 were tracked separately after PR #8.
   task SID, and SYSTEM. The token keeps the worker user SID enabled for the
   normal access check and uses only the task SID as a restricting SID, so the
   own task passes both checks while another task fails the restricting check.
+- Temp and secrets directories remain protected from ancestor inheritance, but
+  their explicit ACEs carry `OICI`: new files and subdirectories inherit only
+  the same trustees. Tasks can therefore reread their own artifacts, workers can
+  collect outputs, and new secrets files retain worker read access. Pipe ACEs do
+  not carry directory-inheritance flags.
 - The per-task pipe name is injected as `XMATR_TASK_PIPE` after inherited-
   environment sanitization. The separate node-service control pipe remains
   worker SID + SYSTEM. The current pipe implementation proves ACL connectivity
@@ -71,15 +76,20 @@ S3 / S5 / S7 were tracked separately after PR #8.
   If Windows displays an interactive UAC prompt, cancel it; approving it fails
   the assertion.
 - W-04c is split into a synchronous own-temp/own-pipe probe and a separate
-  cross-task probe. The latter keeps A's pipe listening without an A client,
-  requires B to receive AccessDenied on that unoccupied instance, distinguishes
-  timeout and IO/busy failures, and captures the exception type/message.
+  cross-task probe. The self probe rereads a new file and requires exactly three
+  inherited ACEs. The cross-task probe keeps A's pipe listening without an A
+  client, requires B to receive AccessDenied on that unoccupied instance, and
+  distinguishes timeout and IO/busy failures. B holds its diagnostic for 10s;
+  the worker reader has a 3s bound per attempt, at most 12 attempts with 500ms
+  spacing, and records start/wait/ExitCode/read errors in the result note.
 - W-05 runs concurrent allow/deny tasks with live 8091/9000 listeners and host
   controls. Acceptance of A's 8091 connection by the host listener is the ready
   signal; the harness does not probe ACL-protected task directories for readiness.
-- W-10 launches a real child with a unique script marker, discovers its PID via
-  `Win32_Process`, and requires the Job to reap it in addition to checking pipes
-  and temporary directories.
+- W-10 launches a real 60s child with a unique script marker and discovers its
+  PID and parent PID via `Win32_Process`. The child must remain alive while its
+  5s task parent is alive, then disappear after the Job closes; an early child
+  exit cannot count as Job reclamation. Pipes and temp directories must also be
+  absent.
 - `TaskProcess::Drop` closes the Job (killing the process tree) before deleting
   the temp directory, retries removal up to 5 times at 100ms intervals for
   asynchronous child teardown, and logs failures that remain.
@@ -91,7 +101,7 @@ S3 / S5 / S7 were tracked separately after PR #8.
 | Item | What it asserts | Verified locally (macOS) | Must run on A2000 |
 |------|-----------------|--------------------------|-------------------|
 | Unit suite — policy | `Endpoint::parse` (IPv4 accept; **IPv6 rejected**; domain/CIDR/wildcard rejection), `TaskLimits` validate + **strict** JSON, `NetworkPolicy` fail-closed + exact match, `EnvPolicy` credential strip, **`validate_task_id`** | ✅ `cargo test` — 11 tests pass | — |
-| Unit suite — acl | SDDL string builders for temp/secrets/control/task pipe; `validate_sid` | ✅ `cargo test` — 5 tests pass | — |
+| Unit suite — acl | Exact SDDL strings: protected temp/secrets ACEs carry `OICI`, pipe ACEs do not; `validate_sid` | ✅ `cargo test` — 5 tests pass | — |
 | Unit suite — job | `JobConfig::from_limits` (MB→bytes, 100ns, validation) | ✅ `cargo test` — 2 tests pass | — |
 | Unit suite — token | `task_sid_string` determinism + uniqueness | ✅ `cargo test` — 2 tests pass | — |
 | Unit suite — wfp | `build_task_filters` fail-closed, permit/block shape, IPv4→u32 byte order, **wildcard permit rejected**, **no PERMIT without an IPv4 remote (0-condition PERMIT impossible)** | ✅ `cargo test` — 5 tests pass | — |
@@ -105,14 +115,14 @@ S3 / S5 / S7 were tracked separately after PR #8.
 | W-02 no elevation | schtasks + UAC denied; same-user empty-input runas cannot silently launch within 5s (supporting evidence only) | ❌ not run | ✅ harness (auto; cancel any interactive UAC prompt) |
 | W-03 dir boundary | A alive; B denied with target present (exit 0); not-found (exit 2) is FAIL | ❌ not run | ✅ harness (auto) |
 | W-04 secrets invisible | secrets dir ACL = worker SID + SYSTEM; task SID denied | ❌ not run | ✅ harness (auto, secrets part) |
-| W-04 own/cross-task pipe | Separate self probe; B is denied A's unoccupied listening pipe with distinct timeout/IO outcomes and captured diagnostics; no request/response framing asserted | ❌ not run | ✅ harness (auto, W-04c-self + W-04c-cross) |
+| W-04 own/cross-task pipe | Self probe rereads a new file and checks three inherited ACEs; B is denied A's unoccupied listening pipe with distinct timeout/IO outcomes; bounded worker-reader diagnostics preserve errors; no request/response framing asserted | ❌ not run | ✅ harness (auto, W-04c-self + W-04c-cross) |
 | W-04 no WFP handle | task process cannot open BFE/WFP engine | ❌ not run | ⚠️ manual (handle inspector) |
 | W-05 outbound block | concurrent task allowlist isolation; direct 9000 denied; host controls unaffected; live 8091/9000 listeners | ❌ not run | ✅ harness (auto) |
 | W-06 process/memory | Job active-process + committed-memory caps | ❌ not run | ✅ harness (auto) |
 | W-07 duration | watchdog wall-clock kill with exit 103 (independent of CPU-time limit) | ❌ not run | ✅ harness (auto) |
 | W-08 disk limit | watchdog terminates job (exit 101) over temp-dir size | ❌ not run | ✅ harness (auto) |
 | W-09 GPU soft limit | watchdog terminates job (exit 102) over VRAM | ❌ not run | ⚠️ manual (needs CUDA workload) |
-| W-10 cleanup | unique-marked child PID discovered via CIM and reaped; Job closed before temp-dir deletion; no leftover pipes/temp dirs | ❌ not run | ✅ harness (auto) |
+| W-10 cleanup | unique-marked child and parent PIDs discovered via CIM; child survives until its task parent exits, then is reaped by Job close; no leftover pipes/temp dirs | ❌ not run | ✅ harness (auto) |
 
 ## Running on the A2000 node
 

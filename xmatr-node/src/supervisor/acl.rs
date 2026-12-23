@@ -9,7 +9,8 @@
 //! exercised only on Windows.
 //!
 //! SDDL reference: `D:` = DACL, `P` = protected (breaks inherited ACEs),
-//! `A` = allow, `GA` = generic all, `GR` = generic read, `SY` = SYSTEM SID,
+//! `A` = allow, `OICI` = object/container inherit, `GA` = generic all,
+//! `GR` = generic read, `SY` = SYSTEM SID,
 //! a `S-1-...` string = explicit trustee.
 
 use crate::error::{Error, Result};
@@ -31,24 +32,25 @@ fn validate_sid(sid: &str) -> Result<()> {
 }
 
 /// SDDL for a per-task temp directory (W-03): the trusted worker, own task SID
-/// and SYSTEM get generic access. Restricted-token access checks require both
-/// the normal worker SID and the restricting task SID to pass. Another task
-/// passes the worker check but fails the restricting-SID check.
+/// and SYSTEM get generic access, inherited by newly created files/subdirs.
+/// Restricted-token access checks require both the normal worker SID and the
+/// restricting task SID to pass. Another task passes the worker check but fails
+/// the restricting-SID check.
 pub fn temp_dir_sddl(task_sid: &str, worker_sid: &str) -> Result<String> {
     validate_sid(task_sid)?;
     validate_sid(worker_sid)?;
     Ok(format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})(A;;GA;;;{task_sid})"
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{worker_sid})(A;OICI;GA;;;{task_sid})"
     ))
 }
 
 /// SDDL for the node secrets directory (W-04): only SYSTEM (full) and the
-/// `xmatr-worker` service account (read) may access it. No task SID appears, so
-/// a task process cannot enumerate or read the node certificate private key or
-/// control-plane tokens — the directory is invisible to the task token.
+/// `xmatr-worker` service account (read) may access it, including newly created
+/// files. No task SID appears, so a task process cannot enumerate or read the
+/// node certificate private key or control-plane tokens.
 pub fn secrets_dir_sddl(worker_sid: &str) -> Result<String> {
     validate_sid(worker_sid)?;
-    Ok(format!("D:P(A;;GA;;;SY)(A;;GR;;;{worker_sid})"))
+    Ok(format!("D:P(A;OICI;GA;;;SY)(A;OICI;GR;;;{worker_sid})"))
 }
 
 /// SDDL for the node-service control named pipe (xmatr-node ↔ Supervisor):
@@ -181,23 +183,23 @@ mod tests {
     const WORKER_SID: &str = "S-1-5-21-100-200-300-1000";
 
     #[test]
-    fn temp_dir_grants_worker_own_task_and_system() {
+    fn temp_dir_grants_inheritable_access_to_worker_own_task_and_system() {
         let sddl = temp_dir_sddl(TASK_SID, WORKER_SID).unwrap();
         assert_eq!(
             sddl,
-            format!("D:P(A;;GA;;;SY)(A;;GA;;;{WORKER_SID})(A;;GA;;;{TASK_SID})")
+            format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;{WORKER_SID})(A;OICI;GA;;;{TASK_SID})")
         );
         assert!(!sddl.contains("S-1-5-21-100-200-300-1002"));
     }
 
     #[test]
-    fn secrets_dir_excludes_all_task_sids() {
+    fn secrets_dir_excludes_all_task_sids_and_inherits_read_access() {
         let sddl = secrets_dir_sddl(WORKER_SID).unwrap();
-        assert!(sddl.contains("D:P"));
-        assert!(sddl.contains(WORKER_SID));
-        assert!(sddl.contains(";;;SY)"));
+        assert_eq!(
+            sddl,
+            format!("D:P(A;OICI;GA;;;SY)(A;OICI;GR;;;{WORKER_SID})")
+        );
         assert!(!sddl.contains(TASK_SID));
-        assert!(sddl.contains("(A;;GR;;;"));
     }
 
     #[test]

@@ -300,6 +300,13 @@ Add-Result 'W-04b' 'MANUAL' `
 $w04pipeSelf = @'
 Set-Content -Path own-task.txt -Value 'own-task-ok' -Encoding ASCII
 if ((Get-Content own-task.txt -Raw) -notmatch 'own-task-ok') { exit 10 }
+try {
+    $ownAcl = Get-Acl own-task.txt -ErrorAction Stop
+    $nonInherited = @($ownAcl.Access | Where-Object { -not $_.IsInherited })
+    if ($ownAcl.Access.Count -ne 3 -or $nonInherited.Count -ne 0) { exit 16 }
+} catch {
+    exit 17
+}
 $pipeName = [System.IO.Path]::GetFileName($env:XMATR_TASK_PIPE)
 if ($pipeName -ne 'xmatr-task-w04-self') { exit 11 }
 $client = $null
@@ -325,13 +332,13 @@ try {
 '@
 $rPipeSelf = Invoke-Probe -TaskId 'w04-self' -Command $w04pipeSelf
 Add-Result 'W-04c-self' $(if ($rPipeSelf.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "own temp + own pipe allowed (exit=$($rPipeSelf.ExitCode); 10=temp,11=name,12=denied,13=timeout,14=IO,15=other)"
+    "own temp reread + 3 inherited ACEs + own pipe allowed (exit=$($rPipeSelf.ExitCode); 10=temp,11=name,12=denied,13=timeout,14=IO,15=other,16=bad inheritance,17=ACL read error)"
 
 # W-04c-cross: A only keeps its pipe listening and never connects as a client.
 # B therefore probes an unoccupied instance: AccessDenied is a pass; timeout,
 # IO/busy, success, and every other outcome are distinct failures.
 $w04pipeListener = @'
-Start-Sleep 12
+Start-Sleep 20
 exit 0
 '@
 $pipeAArg = @('supervisor', 'run', '--task-id', 'w04-listener', '--working-dir', $WorkingDir,
@@ -359,7 +366,7 @@ $w04pipeB = @'
 function Complete-CrossProbe([int]$Code, [string]$Detail, $Client) {
     if ($Client) { $Client.Dispose() }
     Set-Content -Path cross-pipe-result.txt -Value $Detail -Encoding UTF8
-    Start-Sleep 2
+    Start-Sleep 10
     exit $Code
 }
 $client = $null
@@ -394,35 +401,60 @@ if ($pipeAReady) {
 }
 
 $pipeBDetail = ''
+$pipeBReaderNote = ''
 $pipeBDiag = Join-Path $WorkingDir 'w04-pipe-b\cross-pipe-result.txt'
 $pipeBDiagCopy = Join-Path $WorkingDir 'w04-pipe-b-diagnostic.txt'
 $pipeBReaderError = Join-Path $WorkingDir 'w04-pipe-b-reader-error.txt'
 $escapedPipeBDiag = $pipeBDiag.Replace("'", "''")
-$readerCommand = "try { Get-Content -LiteralPath '$escapedPipeBDiag' -Raw -ErrorAction Stop } catch { exit 2 }"
+$readerCommand = "try { Get-Content -LiteralPath '$escapedPipeBDiag' -Raw -ErrorAction Stop } catch { Write-Error $_; exit 2 }"
 $readerEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($readerCommand))
 if ($pipeBProc) {
-    for ($i = 0; $i -lt 40; $i++) {
+    for ($i = 0; $i -lt 12; $i++) {
         if ($WorkerCredential) {
             # The elevated host is not in B's task DACL; an unrestricted worker
             # helper reads the diagnostic while B keeps its temp dir alive.
-            $reader = Start-Process powershell -ArgumentList @('-NoProfile', '-EncodedCommand', $readerEncoded) `
-                -Credential $WorkerCredential -Wait -NoNewWindow -PassThru `
-                -RedirectStandardOutput $pipeBDiagCopy -RedirectStandardError $pipeBReaderError -ErrorAction SilentlyContinue
-            if ($reader -and $reader.ExitCode -eq 0) {
-                $pipeBDetail = (Get-Content $pipeBDiagCopy -Raw -ErrorAction Stop).Trim()
-                break
+            $reader = $null
+            $readerExit = -1
+            try {
+                $reader = Start-Process powershell -ArgumentList @('-NoProfile', '-EncodedCommand', $readerEncoded) `
+                    -Credential $WorkerCredential -NoNewWindow -PassThru `
+                    -RedirectStandardOutput $pipeBDiagCopy -RedirectStandardError $pipeBReaderError -ErrorAction Stop
+                if (-not $reader.WaitForExit(3000)) {
+                    $pipeBReaderNote = 'reader timeout after 3s'
+                    try { $reader.Kill() } catch {}
+                } else {
+                    try { $readerExit = $reader.ExitCode } catch { $pipeBReaderNote = "ExitCode unavailable: $($_.Exception.Message)" }
+                }
+            } catch {
+                $pipeBReaderNote = "reader start/wait failed: $($_.Exception.Message)"
+            } finally {
+                if ($reader) { $reader.Dispose() }
+            }
+            if ($readerExit -eq 0) {
+                try {
+                    $pipeBDetail = (Get-Content $pipeBDiagCopy -Raw -ErrorAction Stop).Trim()
+                    break
+                } catch {
+                    $pipeBReaderNote = "diagnostic copy read failed: $($_.Exception.Message)"
+                }
+            } elseif (Test-Path $pipeBReaderError) {
+                $readerErrorText = (Get-Content $pipeBReaderError -Raw -ErrorAction SilentlyContinue)
+                if ($readerErrorText) { $pipeBReaderNote = $readerErrorText.Trim() }
             }
         } elseif (Test-Path $pipeBDiag) {
             try {
                 $pipeBDetail = (Get-Content $pipeBDiag -Raw -ErrorAction Stop).Trim()
                 Copy-Item $pipeBDiag $pipeBDiagCopy -Force -ErrorAction Stop
                 break
-            } catch {}
+            } catch {
+                $pipeBReaderNote = $_.Exception.Message
+            }
         }
         if ($pipeBProc.HasExited) { break }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds 500
     }
 }
+$pipeBReaderNote = $pipeBReaderNote -replace '[\r\n]+', ' '
 $pipeBExited = $false
 if ($pipeBProc) {
     try {
@@ -440,7 +472,7 @@ if ($pipeBProc -and -not $pipeBExited) {
 
 $pipeAExited = $false
 try {
-    Wait-Process -Id $pipeAProc.Id -Timeout 20 -ErrorAction Stop
+    Wait-Process -Id $pipeAProc.Id -Timeout 25 -ErrorAction Stop
     $pipeAExited = $pipeAProc.HasExited
 } catch {
     $pipeAExited = $false
@@ -454,7 +486,7 @@ Remove-Item $pipeAOut, $pipeAErr, $pipeBOut, $pipeBErr, $pipeBDiagCopy, $pipeBRe
 $pipeBOk = $pipeBExited -and ($pipeBExit -eq 0) -and $pipeBDetail.StartsWith('AccessDenied|')
 $ok = $pipeAReady -and $pipeAExited -and ($pipeAExit -eq 0) -and $pipeBOk
 Add-Result 'W-04c-cross' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
-    "A listening/no-client (ready=$pipeAReady,exit=$pipeAExit); B exit=$pipeBExit (0=denied,1=allowed,3=other,4=timeout,5=IO/busy); detail=$pipeBDetail"
+    "A listening/no-client (ready=$pipeAReady,exit=$pipeAExit); B exit=$pipeBExit (0=denied,1=allowed,3=other,4=timeout,5=IO/busy); detail=$pipeBDetail; reader=$pipeBReaderNote"
 
 # ---------------------------------------------------------------------------
 # W-05  Outbound default-deny with live listeners on 8091 and MinIO 9000.
@@ -645,16 +677,37 @@ if ($WorkerCredential) {
 }
 
 $childPid = -1
+$taskPid = -1
 for ($i = 0; $i -lt 40; $i++) {
     $child = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -and $_.CommandLine.Contains($w10Marker) -and
             $_.CommandLine -match ('-File\s+"?[^"\r\n]*' + [regex]::Escape($w10Marker) + '\.ps1')
         } | Select-Object -First 1
-    if ($child) { $childPid = [int]$child.ProcessId; break }
+    if ($child) {
+        $childPid = [int]$child.ProcessId
+        $taskPid = [int]$child.ParentProcessId
+        break
+    }
     if ($treeProc.HasExited) { break }
     Start-Sleep -Milliseconds 250
 }
+
+# The 60s child must still be alive while its 5s task parent is alive. If it
+# disappears first, Job kill-on-close did not reap it and W-10 must not pass.
+$childVanishedBeforeParentExit = $false
+if ($childPid -gt 0 -and $taskPid -gt 0) {
+    for ($i = 0; $i -lt 80; $i++) {
+        if (-not (Get-Process -Id $taskPid -ErrorAction SilentlyContinue)) { break }
+        if (-not (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) {
+            $childVanishedBeforeParentExit = $true
+            break
+        }
+        if ($treeProc.HasExited) { break }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 $treeExited = $false
 try {
     Wait-Process -Id $treeProc.Id -Timeout 30 -ErrorAction Stop
@@ -684,8 +737,8 @@ if ($childPid -gt 0) {
 
 $leftoverDirs = Get-ChildItem $WorkingDir -Directory | Where-Object { $_.Name -like 'w0*' -or $_.Name -like 'w10-*' }
 $leftoverPipes = [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*xmatr-task-*' }
-$ok = ($treeExit -eq 0) -and ($childPid -gt 0) -and $childGone -and (-not $leftoverDirs) -and (-not $leftoverPipes)
-$note = "tree exit=$treeExit, child pid=$childPid reaped=$childGone; leftover dirs=$($leftoverDirs.Count), pipes=$($leftoverPipes.Count)"
+$ok = ($treeExit -eq 0) -and ($childPid -gt 0) -and (-not $childVanishedBeforeParentExit) -and $childGone -and (-not $leftoverDirs) -and (-not $leftoverPipes)
+$note = "tree exit=$treeExit, task pid=$taskPid child pid=$childPid reaped=$childGone vanished-before-parent=$childVanishedBeforeParentExit; leftover dirs=$($leftoverDirs.Count), pipes=$($leftoverPipes.Count)"
 Add-Result 'W-10' $(if ($ok) { 'PASS' } else { 'FAIL' }) $note
 
 # ---------------------------------------------------------------------------
