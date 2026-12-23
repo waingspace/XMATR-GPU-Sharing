@@ -72,12 +72,9 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL,
-    };
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_SUCCESS, HLOCAL};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
-        SetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -166,40 +163,10 @@ mod windows {
         }
         Ok(())
     }
-
-    /// Apply an SDDL string to a kernel-object handle (the server end of a named
-    /// pipe) as a protected DACL.
-    pub fn apply_sddl_to_handle(handle: HANDLE, sddl: &str) -> Result<()> {
-        let guard = sddl_to_security_descriptor(sddl)?;
-        let dacl = unsafe { descriptor_dacl(guard.0) };
-        if dacl.is_null() {
-            return Err(Error::Policy(format!("SDDL has no DACL: {sddl}")));
-        }
-        let rc = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                PROTECTED_DACL,
-                ptr::null(),
-                ptr::null(),
-                dacl as *const _,
-                ptr::null(),
-            )
-        };
-        if rc != ERROR_SUCCESS as u32 {
-            return Err(Error::Policy(format!(
-                "SetSecurityInfo on pipe failed: error {rc}"
-            )));
-        }
-        // CloseHandle belongs to Foundation; reference it so the import is used
-        // even if callers close handles elsewhere.
-        let _ = CloseHandle;
-        Ok(())
-    }
 }
 
 #[cfg(windows)]
-pub use windows::{apply_sddl_to_handle, apply_sddl_to_path, sddl_to_security_descriptor, SdGuard};
+pub use windows::{apply_sddl_to_path, sddl_to_security_descriptor, SdGuard};
 
 #[cfg(test)]
 mod tests {
@@ -231,10 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn task_pipe_isolates_per_task_sid() {
-        let pipe_a = task_pipe_sddl("S-1-5-21-1-2-3-111").unwrap();
-        let sid_b = "S-1-5-21-1-2-3-222";
-        assert!(!pipe_a.contains(sid_b));
+    fn task_pipe_grants_only_own_task_and_system() {
+        let sid_a = "S-1-5-21-1-2-3-111";
+        let pipe_a = task_pipe_sddl(sid_a).unwrap();
+        assert_eq!(pipe_a, format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_a})"));
+        assert!(!pipe_a.contains("S-1-5-21-1-2-3-222"));
+        assert!(!pipe_a.contains(WORKER_SID));
     }
 
     #[test]

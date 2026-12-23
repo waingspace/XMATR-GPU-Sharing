@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::error::{Error, Result};
 
 #[cfg(windows)]
-use super::acl::{apply_sddl_to_handle, apply_sddl_to_path};
+use super::acl::{apply_sddl_to_path, sddl_to_security_descriptor};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::acl::{task_pipe_sddl, temp_dir_sddl};
 #[cfg_attr(not(windows), allow(unused_imports))]
@@ -212,8 +212,8 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     let pipe_name = format!(r"\\.\pipe\xmatr-task-{}", cfg.task_id);
     let pipe_handle = create_task_pipe(&pipe_name, &task_sid)?;
 
-    // 6. Sanitized environment (strip cloud creds / tokens / user paths). W-04.
-    let env_block = build_env_block(&cfg.env);
+    // 6. Sanitized environment plus the own-task pipe endpoint. W-04.
+    let env_block = build_env_block(&cfg.env, &pipe_name);
 
     // 7. Spawn under the restricted token, suspended, then assign to the job and
     //    resume so the process never runs outside the job.
@@ -287,11 +287,11 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
 
 #[cfg(windows)]
 fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
-    use std::ptr;
     let wide = to_wide(name);
+    let sd = sddl_to_security_descriptor(&task_pipe_sddl(task_sid)?)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
+        lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
     let handle = unsafe {
@@ -312,20 +312,29 @@ fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
             unsafe { GetLastError() }
         )));
     }
-    apply_sddl_to_handle(handle, &task_pipe_sddl(task_sid)?)?;
     Ok(handle)
+}
+
+#[cfg(any(windows, test))]
+const TASK_PIPE_ENV: &str = "XMATR_TASK_PIPE";
+
+#[cfg(any(windows, test))]
+fn task_environment(env: &[(String, String)], pipe_name: &str) -> Vec<(String, String)> {
+    let policy = EnvPolicy::default();
+    let mut sanitized: Vec<(String, String)> = policy.sanitize(env).into_iter().cloned().collect();
+    sanitized.push((TASK_PIPE_ENV.into(), pipe_name.into()));
+    sanitized
 }
 
 /// Build the Unicode environment block for CreateProcessAsUserW:
 /// `NAME=VALUE\0` pairs followed by an extra `\0`, UTF-16, sanitized through
 /// the env policy.
 #[cfg(windows)]
-fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
-    let policy = EnvPolicy::default();
+fn build_env_block(env: &[(String, String)], pipe_name: &str) -> Vec<u16> {
     let mut block: Vec<u16> = Vec::new();
-    for (k, v) in policy.sanitize(env) {
+    for (k, v) in task_environment(env, pipe_name) {
         let pair = format!("{k}={v}");
-        block.extend(OsStr::new(&pair).encode_wide());
+        block.extend(pair.encode_utf16());
         block.push(0);
     }
     block.push(0);
@@ -390,6 +399,25 @@ mod tests {
         assert!(line.starts_with("python "));
         assert!(line.contains("\"run task.py\""));
         assert!(line.ends_with(" --x"));
+    }
+
+    #[test]
+    fn own_task_pipe_is_injected_after_env_sanitization() {
+        let env = vec![
+            ("PATH".into(), "C:\\Windows\\System32".into()),
+            (TASK_PIPE_ENV.into(), r"\\.\pipe\attacker-controlled".into()),
+            ("XMATR_TOKEN".into(), "must-not-leak".into()),
+        ];
+        let pipe = r"\\.\pipe\xmatr-task-t-1";
+        let actual = task_environment(&env, pipe);
+        let pipe_values: Vec<_> = actual
+            .iter()
+            .filter(|(key, _)| key == TASK_PIPE_ENV)
+            .collect();
+        assert_eq!(pipe_values.len(), 1);
+        assert_eq!(pipe_values[0].1, pipe);
+        assert!(actual.iter().any(|(key, _)| key == "PATH"));
+        assert!(!actual.iter().any(|(key, _)| key == "XMATR_TOKEN"));
     }
 
     fn valid_launch() -> TaskLaunch {

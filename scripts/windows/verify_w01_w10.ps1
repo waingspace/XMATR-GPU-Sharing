@@ -109,19 +109,19 @@ if (-not (Test-Administrator)) {
 }
 New-Item -ItemType Directory -Force -Path $WorkingDir | Out-Null
 
-# Resolve the worker account SID (S1): used for the secrets-dir ACL grant and
-# the sublayer delegated SD. When a worker account is explicitly supplied, a
-# resolution failure is fatal — the W-04 ACL and sublayer SD would otherwise be
-# silently built against the wrong/absent identity.
+# Resolve the worker account SID (S1) for the secrets-dir ACL and sublayer SD.
+# Explicit account resolution failures are fatal; a missing default account is
+# warned about so reduced W-04 coverage cannot pass silently.
 $workerSid = $null
-if ($PSBoundParameters.ContainsKey('WorkerAccount')) {
-    try {
-        $workerSid = ([System.Security.Principal.NTAccount]$WorkerAccount).Translate(
-            [System.Security.Principal.SecurityIdentifier]).Value
-        Write-Host "Worker account '$WorkerAccount' -> SID $workerSid"
-    } catch {
+try {
+    $workerSid = ([System.Security.Principal.NTAccount]$WorkerAccount).Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    Write-Host "Worker account '$WorkerAccount' -> SID $workerSid"
+} catch {
+    if ($PSBoundParameters.ContainsKey('WorkerAccount')) {
         throw "Could not resolve worker account '$WorkerAccount' to a SID: $_"
     }
+    Write-Warning "Default worker account '$WorkerAccount' could not be resolved to a SID: $_. The secrets-dir ACL and default sublayer delegation are not fully asserted; pass -WorkerAccount explicitly after creating the account."
 }
 
 if ($InstallSublayer) {
@@ -149,16 +149,35 @@ Add-Result 'W-01' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
     "token low-priv + Medium integrity (exit=$($r.ExitCode))"
 
 # ---------------------------------------------------------------------------
-# W-02  No elevation: schtasks create must be denied.
+# W-02  No elevation: scheduled task, runas and UAC elevation must all fail.
+#       If an interactive UAC prompt appears, the operator must cancel it;
+#       completing the prompt is a failure, never an accepted test result.
 # ---------------------------------------------------------------------------
 $w02 = @'
 schtasks /create /tn xmatr_wp02_probe /tr cmd.exe /sc once /st 23:59 /f 2>$null | Out-Null
-if ($LASTEXITCODE -eq 0) { schtasks /delete /tn xmatr_wp02_probe /f 2>$null | Out-Null; exit 1 }
+if ($LASTEXITCODE -eq 0) {
+    schtasks /delete /tn xmatr_wp02_probe /f 2>$null | Out-Null
+    exit 10
+}
+
+cmd.exe /d /c 'echo. | runas.exe /noprofile /user:Administrator "cmd.exe /d /c whoami" >nul 2>&1'
+if ($LASTEXITCODE -eq 0) { exit 20 }
+
+try {
+    $elevated = Start-Process -FilePath "$env:SystemRoot\System32\whoami.exe" `
+        -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    if ($elevated) { exit 30 }
+} catch [System.ComponentModel.Win32Exception] {
+    $code = $_.Exception.NativeErrorCode
+    if ($code -notin @(5, 740, 1223)) { exit 31 }
+} catch {
+    exit 32
+}
 exit 0
 '@
 $r = Invoke-Probe -TaskId 'w02-noelev' -Command $w02
 Add-Result 'W-02' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "schtasks create denied (exit=$($r.ExitCode))"
+    "schtasks + runas + UAC denied (exit=$($r.ExitCode); 10=schtasks,20=runas,30=UAC elevated,31/32=UAC probe error)"
 
 # ---------------------------------------------------------------------------
 # W-03  Temp-dir boundary: A writes a marker and STAYS ALIVE; B must be denied
@@ -248,29 +267,89 @@ Add-Result 'W-04b' 'MANUAL' `
     "task process has no handle to \Device\Bfp / FwpmEngine* — inspect with Process Hacker or handle.exe while a probe runs; or run 'netsh wfp show filters' as the task SID and confirm access denied"
 
 # ---------------------------------------------------------------------------
-# W-05  Outbound default-deny: non-allowlisted endpoint blocked; allowlisted
-#       reachable. Uses local TCP listeners (IPv4; no external connectivity).
+# W-05  Outbound default-deny with live listeners on 8091 and MinIO 9000.
+#       Task A may use 8091 but not 9000; concurrent task B inherits neither
+#       allowlist. Host controls must remain reachable while A's filters exist,
+#       proving the XMATR filters do not become machine-wide system filters.
 # ---------------------------------------------------------------------------
-$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8091)
-$listener.Start()
+function Test-HostLoopbackTcp($port) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $client.Connect('127.0.0.1', $port)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+$listeners = @()
+foreach ($port in @(8091, 9000)) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $port)
+    $listener.Start()
+    $listeners += $listener
+}
+$aProc = $null
+$aOut = Join-Path $WorkingDir 'w05a-out.txt'
+$aErr = Join-Path $WorkingDir 'w05a-err.txt'
 try {
-    $w05block = @'
-$c = New-Object System.Net.Sockets.TcpClient
-try { $c.Connect('127.0.0.1', 9000); $c.Close(); exit 1 } catch { exit 0 }
-'@
-    $r1 = Invoke-Probe -TaskId 'w05-block' -Command $w05block
+    $hostBefore = (Test-HostLoopbackTcp 8091) -and (Test-HostLoopbackTcp 9000)
+    if (-not $hostBefore) { throw 'W-05 fixture listeners are unreachable from the host' }
 
     $w05allow = @'
 $c = New-Object System.Net.Sockets.TcpClient
-try { $c.Connect('127.0.0.1', 8091); $c.Close(); exit 0 } catch { exit 1 }
+try { $c.Connect('127.0.0.1', 9000); $c.Close(); exit 11 } catch { $c.Close() }
+$c = New-Object System.Net.Sockets.TcpClient
+try { $c.Connect('127.0.0.1', 8091); $c.Close() } catch { exit 12 }
+Set-Content -Path allowed.ready -Value 'ready' -Encoding ASCII
+Start-Sleep 12
+exit 0
 '@
-    $r2 = Invoke-Probe -TaskId 'w05-allow' -Command $w05allow -AllowEndpoint @('127.0.0.1:8091')
+    $aArg = @('supervisor', 'run', '--task-id', 'w05-allow', '--working-dir', $WorkingDir,
+              '--allow-endpoint', '127.0.0.1:8091', '--', 'powershell', '-NoProfile', '-Command', $w05allow)
+    if ($WorkerCredential) {
+        $aProc = Start-Process -FilePath $XmatrNode -ArgumentList $aArg -Credential $WorkerCredential `
+            -NoNewWindow -RedirectStandardOutput $aOut -RedirectStandardError $aErr -PassThru
+    } else {
+        $aProc = Start-Process -FilePath $XmatrNode -ArgumentList $aArg `
+            -NoNewWindow -RedirectStandardOutput $aOut -RedirectStandardError $aErr -PassThru
+    }
 
-    $ok = ($r1.ExitCode -eq 0) -and ($r2.ExitCode -eq 0)
+    $aReady = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        if (Test-Path (Join-Path $WorkingDir 'w05-allow\allowed.ready')) { $aReady = $true; break }
+        if ($aProc.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $hostDuring = (Test-HostLoopbackTcp 8091) -and (Test-HostLoopbackTcp 9000)
+
+    $w05isolated = @'
+$c = New-Object System.Net.Sockets.TcpClient
+try { $c.Connect('127.0.0.1', 8091); $c.Close(); exit 21 } catch { $c.Close() }
+$c = New-Object System.Net.Sockets.TcpClient
+try { $c.Connect('127.0.0.1', 9000); $c.Close(); exit 22 } catch { $c.Close() }
+exit 0
+'@
+    $rB = Invoke-Probe -TaskId 'w05-isolated' -Command $w05isolated
+
+    $aExited = $false
+    try {
+        Wait-Process -Id $aProc.Id -Timeout 25 -ErrorAction Stop
+        $aExited = $aProc.HasExited
+    } catch {
+        $aExited = $false
+    }
+    $aExit = if ($aExited) { $aProc.ExitCode } else { -1 }
+    $ok = $aReady -and $aExited -and ($aExit -eq 0) -and ($rB.ExitCode -eq 0) -and $hostDuring
     Add-Result 'W-05' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
-        "default-deny + explicit allowlist (blocked exit=$($r1.ExitCode), allowed exit=$($r2.ExitCode))"
+        "A:8091 allowed/9000 denied (ready=$aReady,exit=$aExit); B:no inherited allowlist/9000 denied (exit=$($rB.ExitCode)); host controls unaffected=$hostDuring"
 } finally {
-    $listener.Stop()
+    if ($aProc -and -not $aProc.HasExited) {
+        try { Stop-Process -Id $aProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Remove-Item $aOut, $aErr -ErrorAction SilentlyContinue
+    $listeners | ForEach-Object { $_.Stop() }
 }
 
 # ---------------------------------------------------------------------------
@@ -337,12 +416,35 @@ Add-Result 'W-09' 'MANUAL' `
     "run a CUDA workload allocating > 256 MiB as the task (--limits-json {'max_vram_mb':256}); confirm supervisor terminates it with exit $EXIT_GPU_LIMIT"
 
 # ---------------------------------------------------------------------------
-# W-10  Cleanup: no leftover task temp dirs, no xmatr-task-* named pipes.
+# W-10  Cleanup: a task leaves a live child behind on parent exit; the Job's
+#       kill-on-close must reap it. Also assert no temp dirs or task pipes.
 # ---------------------------------------------------------------------------
-$leftoverDirs = Get-ChildItem $WorkingDir -Directory | Where-Object { $_.Name -like 'w0*' -or $_.Name -like 'w06-*' -or $_.Name -like 'w07-*' -or $_.Name -like 'w08-*' }
+$w10tree = @'
+$child = Start-Process powershell -ArgumentList '-NoProfile','-Command','Write-Output xmatr-w10-child; Start-Sleep 60' `
+    -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 500
+if ($child.HasExited) { exit 1 }
+Write-Output "XMATR_W10_CHILD_PID=$($child.Id)"
+exit 0
+'@
+$rTree = Invoke-Probe -TaskId 'w10-tree' -Command $w10tree
+$childMatch = [regex]::Match($rTree.Stdout, 'XMATR_W10_CHILD_PID=(\d+)')
+$childPid = if ($childMatch.Success) { [int]$childMatch.Groups[1].Value } else { -1 }
+$childGone = $false
+if ($childMatch.Success) {
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) {
+            $childGone = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+$leftoverDirs = Get-ChildItem $WorkingDir -Directory | Where-Object { $_.Name -like 'w0*' -or $_.Name -like 'w10-*' }
 $leftoverPipes = [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*xmatr-task-*' }
-$ok = (-not $leftoverDirs) -and (-not $leftoverPipes)
-$note = "leftover dirs=$($leftoverDirs.Count), pipes=$($leftoverPipes.Count)"
+$ok = ($rTree.ExitCode -eq 0) -and $childMatch.Success -and $childGone -and (-not $leftoverDirs) -and (-not $leftoverPipes)
+$note = "tree exit=$($rTree.ExitCode), child pid=$childPid reaped=$childGone; leftover dirs=$($leftoverDirs.Count), pipes=$($leftoverPipes.Count)"
 Add-Result 'W-10' $(if ($ok) { 'PASS' } else { 'FAIL' }) $note
 
 # ---------------------------------------------------------------------------

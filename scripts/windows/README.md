@@ -46,7 +46,24 @@ reported as passed.
 - **S6**: `TaskLimits::from_json` rejects invalid (wrong-type / negative /
   out-of-range) values instead of silently falling back to defaults.
 
-S3 / S5 / S7 are tracked in a follow-up issue and are **not** in this change.
+S3 / S5 / S7 were tracked separately after PR #8.
+
+## DEV-37 follow-up
+
+- `CreateNamedPipeW` receives the task security descriptor in
+  `SECURITY_ATTRIBUTES`; there is no default-ACL window before a second API call.
+- The per-task Runtime pipe grants only its own task SID and SYSTEM, and its name
+  is injected as `XMATR_TASK_PIPE` after inherited-environment sanitization. The
+  separate node-service control pipe remains worker SID + SYSTEM.
+- W-02 checks `schtasks`, `runas`, and a UAC `RunAs` request. If Windows displays
+  an interactive UAC prompt, cancel it; approving it fails the assertion.
+- W-05 runs concurrent allow/deny tasks with live 8091/9000 listeners and host
+  controls, covering cross-task allowlist isolation, direct MinIO access, and
+  machine-wide filter interference.
+- W-10 launches a real child process, captures its PID, and requires the Job to
+  reap it in addition to checking pipes and temporary directories.
+- Default `xmatr-worker` SID resolution now emits a warning on failure; an
+  explicitly supplied unresolved `-WorkerAccount` remains fatal.
 
 ## Run matrix
 
@@ -58,21 +75,21 @@ S3 / S5 / S7 are tracked in a follow-up issue and are **not** in this change.
 | Unit suite — token | `task_sid_string` determinism + uniqueness | ✅ `cargo test` — 2 tests pass | — |
 | Unit suite — wfp | `build_task_filters` fail-closed, permit/block shape, IPv4→u32 byte order, **wildcard permit rejected**, **no PERMIT without an IPv4 remote (0-condition PERMIT impossible)** | ✅ `cargo test` — 5 tests pass | — |
 | Unit suite — watchdog | `dir_size_bytes`, `parse_nvidia_smi_vram_mb`, `vram_exceeds`, **`wall_clock_exceeded`**, config carries duration | ✅ `cargo test` — 5 tests pass | — |
-| Unit suite — runtime | `TaskLaunch::validate` (incl. task_id), command-line quoting | ✅ `cargo test` — 2 tests pass | — |
+| Unit suite — runtime | `TaskLaunch::validate` (incl. task_id), command-line quoting, own-task pipe environment injection | ✅ `cargo test` — 3 tests pass | — |
 | `cargo fmt --check` | formatting | ✅ RC=0 | — |
 | `cargo clippy -D warnings` | non-Windows build warnings | ✅ RC=0 | run `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` on/for Windows |
-| `cargo build` Windows target | `#[cfg(windows)]` actually compiles (incl. ALE layer / self-relative SD / persistent session) | ❌ not run (no Windows target installed locally) | ✅ required |
+| `cargo check` Windows target | `#[cfg(windows)]` actually compiles (incl. ALE layer / self-relative SD / persistent session / pipe creation SD) | ❌ RC=101 (`ring`/`aws-lc-sys` require unavailable `x86_64-w64-mingw32-gcc`; project code not reached) | ✅ required |
 | W-01 low-priv token | no Administrators SID, Medium integrity | ❌ not run | ✅ harness (auto) |
-| W-02 no elevation | schtasks denied | ❌ not run | ✅ harness (auto) |
+| W-02 no elevation | schtasks + runas + UAC RunAs denied | ❌ not run | ✅ harness (auto; cancel any interactive UAC prompt) |
 | W-03 dir boundary | A alive; B denied with target present (exit 0); not-found (exit 2) is FAIL | ❌ not run | ✅ harness (auto) |
 | W-04 secrets invisible | secrets dir ACL = worker SID + SYSTEM; task SID denied | ❌ not run | ✅ harness (auto, secrets part) |
 | W-04 no WFP handle | task process cannot open BFE/WFP engine | ❌ not run | ⚠️ manual (handle inspector) |
-| W-05 outbound block | default-deny; only explicit IPv4 allowlist reachable; filters scoped to task SID | ❌ not run | ✅ harness (auto, needs a listener) |
+| W-05 outbound block | concurrent task allowlist isolation; direct 9000 denied; host controls unaffected; live 8091/9000 listeners | ❌ not run | ✅ harness (auto) |
 | W-06 process/memory | Job active-process + committed-memory caps | ❌ not run | ✅ harness (auto) |
 | W-07 duration | watchdog wall-clock kill with exit 103 (independent of CPU-time limit) | ❌ not run | ✅ harness (auto) |
 | W-08 disk limit | watchdog terminates job (exit 101) over temp-dir size | ❌ not run | ✅ harness (auto) |
 | W-09 GPU soft limit | watchdog terminates job (exit 102) over VRAM | ❌ not run | ⚠️ manual (needs CUDA workload) |
-| W-10 cleanup | no leftover processes/pipes/temp dirs/handles | ❌ not run | ✅ harness (auto) |
+| W-10 cleanup | real child PID reaped; no leftover pipes/temp dirs | ❌ not run | ✅ harness (auto) |
 
 ## Running on the A2000 node
 
