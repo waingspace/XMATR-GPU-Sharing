@@ -79,8 +79,10 @@ async fn main() -> Result<()> {
                 // persisted. A *connection* failure (DB temporarily unreachable)
                 // is different and degrades gracefully in the arm below.
                 db::run_migrations(&pool).await.map_err(|e| {
+                    // Do not include `url` in the message: DATABASE_URL carries
+                    // the database password and would be written to stderr/logs.
                     Error::Config(format!(
-                        "schema migration failed against {url}: {e}; refusing to start with an \
+                        "schema migration failed: {e}; refusing to start with an \
                          inconsistent schema (reset _sqlx_migrations or rebuild the database, then restart)"
                     ))
                 })?;
