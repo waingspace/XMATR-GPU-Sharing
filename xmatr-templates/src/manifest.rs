@@ -1,4 +1,4 @@
-//! Signed task-template manifest schema (07 附录 A, 17 §1).
+//! Signed task-template manifest schema.
 //!
 //! A manifest describes a fixed, reviewable unit of work the network will
 //! accept. It is published with an ed25519 signature so consumers (the control
@@ -29,7 +29,7 @@ use crate::sign::{self, TemplateSigningKey};
 /// omit it); when present it must equal this value.
 pub const MANIFEST_SCHEMA_VERSION: &str = "1.0";
 
-/// Top-level fields every manifest must declare (07 附录 A + 17 §1).
+/// Top-level fields every manifest must declare.
 const REQUIRED_FIELDS: &[&str] = &[
     "template_id",
     "version",

@@ -1,4 +1,4 @@
-//! Supervisor: per-task isolation for the Windows Runtime (19-Windows节点隔离实现规范).
+//! Supervisor: per-task isolation for the Windows Runtime (Windows node isolation design).
 //!
 //! This crate compiles on every platform, but the actual Win32 enforcement
 //! (restricted token, Job Object, ACL, WFP) lives behind `#[cfg(windows)]`. On

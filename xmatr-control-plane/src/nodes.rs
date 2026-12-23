@@ -7,8 +7,8 @@ use crate::protocol::NodeRegister;
 /// Persist (or refresh) a node registration in the `nodes` table. Idempotent
 /// UPSERT: a reconnect refreshes cert fields and marks the node online without
 /// duplicating rows. `cert_not_after` is parsed from the peer certificate by
-/// the channel and stored so expiry can be tracked (09 nodes table, 08 注册
-/// 校验④).
+/// the channel and stored so expiry can be tracked (data model / registration
+/// validation).
 pub async fn upsert_registration(
     pool: &PgPool,
     reg: &NodeRegister,

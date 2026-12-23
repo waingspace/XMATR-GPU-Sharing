@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 
 /// Every node identity is an ed25519 public key; its `node_id` carries that key
 /// so the mTLS client certificate (CN) and the registration signature can both
-/// be bound to it (01 附录 B, 08 注册校验②).
+/// be bound to it (identity-binding / registration validation).
 pub const NODE_ID_PREFIX: &str = "node-ed25519-pubkey-";
 
 /// Render a 32-byte ed25519 public key as the canonical node id.

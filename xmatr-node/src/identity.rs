@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 
 /// A node's ed25519 identity: the private key that signs `NODE_REGISTER`, and
 /// the derived `node_id` (`node-ed25519-pubkey-<64hex>`) whose embedded public
-/// key the control plane uses to verify that signature (01 附录 B, 08 ②).
+/// key the control plane uses to verify that signature (identity-binding / registration rules).
 pub struct NodeIdentity {
     pub node_id: String,
     signing_key: Ed25519KeyPair,

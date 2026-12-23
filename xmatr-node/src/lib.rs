@@ -2,7 +2,7 @@
 //! control plane (port 8091), lease receive, and heartbeat reporting.
 //!
 //! The wire protocol and identity encoding are shared with the control plane
-//! via the `xmatr-protocol` crate (08-模块边界协议与协作规范).
+//! via the `xmatr-protocol` crate (the shared wire-protocol contract).
 
 pub mod cert;
 pub mod client;

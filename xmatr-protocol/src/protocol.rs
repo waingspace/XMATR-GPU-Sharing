@@ -4,9 +4,9 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::identity;
 
-/// Protocol version spoken by this skeleton (see 08-模块边界协议).
+/// Protocol version spoken by this skeleton (see the XMATR wire protocol).
 ///
-/// This is a P0 **skeleton subset** of the 08 schema: optional fields are
+/// This is a P0 **skeleton subset** of the wire-protocol schema: optional fields are
 /// accepted and echoed so the wire format stays forward-compatible, but typed
 /// modeling of `os` / `hardware_capabilities` / `resource_limits` / etc. lands
 /// in WP-3 (node) and WP-5 (scheduling). Peers sending a different major/minor
@@ -112,7 +112,7 @@ impl NodeRegister {
     }
 
     /// Verify the ed25519 signature against the public key embedded in
-    /// `node_id`. Binds the registration to the node identity (08 ②, 01 B).
+    /// `node_id`. Binds the registration to the node identity (identity-binding / registration validation).
     pub fn verify_signature(&self) -> Result<()> {
         identity::verify_node_signature(&self.node_id, &self.signing_payload(), &self.signature)
     }
@@ -122,7 +122,7 @@ impl NodeRegister {
 pub struct TemplateRef {
     pub id: String,
     pub version: String,
-    /// Skeleton subset: added for 08 forward-compatibility; populated in WP-5.
+    /// Skeleton subset: added for forward-compatibility; populated in WP-5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
 }
@@ -136,22 +136,22 @@ pub struct LeaseAssign {
     pub pool_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
-    /// Skeleton subset: `replication { role, sample_rate }` (08).
+    /// Skeleton subset: `replication { role, sample_rate }` (wire protocol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication: Option<serde_json::Value>,
     pub lease_token: String,
     pub lease_expires_at: String,
-    /// Skeleton subset: `resource_limits` (08), populated in WP-5.
+    /// Skeleton subset: `resource_limits` (wire protocol), populated in WP-5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_limits: Option<serde_json::Value>,
-    /// Skeleton subset: object-storage proxy URLs (08 安全#4), WP-5.
+    /// Skeleton subset: object-storage proxy URLs, WP-5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_urls: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
-    /// Skeleton subset: control-plane signature over the lease (08).
+    /// Skeleton subset: control-plane signature over the lease (wire protocol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }

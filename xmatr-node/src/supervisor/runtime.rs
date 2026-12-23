@@ -140,7 +140,7 @@ impl Drop for TaskProcess {
         // Stop the watchdog FIRST: its polling thread holds the job handle and
         // may call TerminateJobObject; the job/process handles drop in field
         // declaration order after this body, so joining the thread up front
-        // eliminates any use-after-close window (B-WP4-5). stop() is idempotent.
+        // eliminates any use-after-close window. stop() is idempotent.
         self.inner.watchdog.stop();
         // Remove WFP filters, close the pipe, kill the job (kill-on-close ends
         // the process tree), then delete the temp dir. Order matters: filters

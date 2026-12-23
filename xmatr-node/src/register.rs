@@ -16,7 +16,7 @@ pub const NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// The signature covers `NodeRegister::signing_payload()` (the payload minus
 /// the `signature` field, canonical JSON) and is verified by the control plane
-/// against the ed25519 public key embedded in `node_id` (08 ②).
+/// against the ed25519 public key embedded in `node_id` (registration validation).
 pub fn build_register_message(
     identity: &NodeIdentity,
     cert: &LoadedCert,
