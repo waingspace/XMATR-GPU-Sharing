@@ -164,9 +164,7 @@ mod windows {
     use std::ptr;
 
     use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE,
-    };
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE};
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
         FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
@@ -174,8 +172,8 @@ mod windows {
         FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
         FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0,
-        FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_TYPE,
-        FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
+        FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16,
+        FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
     };
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorLength, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR,
@@ -484,7 +482,6 @@ mod windows {
     impl Drop for WfpEngine {
         fn drop(&mut self) {
             unsafe { FwpmEngineClose0(self.handle) };
-            let _ = CloseHandle; // kept for completeness; engine has its own close
         }
     }
 
@@ -492,11 +489,6 @@ mod windows {
         let b = u.as_bytes();
         GUID::from_u128(u128::from_be_bytes(*b))
     }
-
-    // Touch the type aliases so unused-import lints don't fire on non-Windows
-    // builds of this cfg-gated module.
-    #[allow(dead_code)]
-    fn _type_refs(_: FWP_DATA_TYPE, _: FWP_MATCH_TYPE) {}
 }
 
 #[cfg(windows)]

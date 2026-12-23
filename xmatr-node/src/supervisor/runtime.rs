@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::error::{Error, Result};
 
 #[cfg(windows)]
-use super::acl::{apply_sddl_to_handle, apply_sddl_to_path};
+use super::acl::{apply_sddl_to_path, sddl_to_security_descriptor};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::acl::{task_pipe_sddl, temp_dir_sddl};
 #[cfg_attr(not(windows), allow(unused_imports))]
@@ -23,7 +23,7 @@ use super::policy::{validate_task_id, NetworkPolicy, TaskLimits};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::token::task_sid_string;
 #[cfg(windows)]
-use super::token::RestrictedToken;
+use super::token::{current_user_sid_string, RestrictedToken};
 #[cfg(windows)]
 use super::watchdog::{Watchdog, WatchdogConfig};
 use super::wfp::build_task_filters;
@@ -72,7 +72,7 @@ struct TaskProcessInner {
     process_handle: windows_sys::Win32::Foundation::HANDLE,
     thread_handle: windows_sys::Win32::Foundation::HANDLE,
     pid: u32,
-    job: JobObject,
+    job: Option<JobObject>,
     #[allow(dead_code)]
     token: RestrictedToken,
     #[allow(dead_code)]
@@ -138,20 +138,38 @@ impl TaskProcess {
 impl Drop for TaskProcess {
     fn drop(&mut self) {
         // Stop the watchdog FIRST: its polling thread holds the job handle and
-        // may call TerminateJobObject; the job/process handles drop in field
-        // declaration order after this body, so joining the thread up front
-        // eliminates any use-after-close window. stop() is idempotent.
+        // may call TerminateJobObject. stop() is idempotent.
         self.inner.watchdog.stop();
-        // Remove WFP filters, close the pipe, kill the job (kill-on-close ends
-        // the process tree), then delete the temp dir. Order matters: filters
-        // out first, then the process tree, then scratch.
         self.inner.engine.remove_filters(&self.inner.filter_keys);
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.inner.pipe_handle);
+        }
+        // Closing the last job handle kills the whole tree. Do it before
+        // removing scratch because a surviving child keeps its cwd there.
+        drop(self.inner.job.take());
+        unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.inner.process_handle);
             windows_sys::Win32::Foundation::CloseHandle(self.inner.thread_handle);
         }
-        let _ = std::fs::remove_dir_all(&self.inner.temp_dir);
+        // Job teardown is asynchronous; allow children to release their cwd.
+        let mut last_error = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            match std::fs::remove_dir_all(&self.inner.temp_dir) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if let Some(error) = last_error {
+            tracing::warn!(
+                path = %self.inner.temp_dir.display(),
+                %error,
+                "failed to remove task temp dir after 5 attempts"
+            );
+        }
     }
 }
 
@@ -189,18 +207,20 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     };
 
     let task_sid = task_sid_string(&cfg.task_id);
+    let worker_sid = current_user_sid_string()?;
     let limits_cfg = JobConfig::from_limits(&cfg.limits)?;
 
-    // 1. Temp dir + ACL (only task SID + SYSTEM, no xmatr-worker). W-03.
+    // 1. Temp dir + ACL (trusted worker + own task SID + SYSTEM). W-03.
     let temp_dir = cfg.working_dir.join(&cfg.task_id);
     std::fs::create_dir_all(&temp_dir)?;
-    apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid)?)?;
+    apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid, &worker_sid)?)?;
 
     // 2. Job Object (process/memory/CPU/duration limits + kill-on-close). W-06/W-07.
     let job = JobObject::create(&limits_cfg)?;
 
-    // 3. Restricted token: privileges disabled, xmatr-worker groups deny-only,
-    //    access restricted to the task SID, Medium integrity. W-01/W-02.
+    // 3. Restricted token: privileges and group grants disabled; the worker
+    //    user stays enabled for the normal check, with only the task SID in the
+    //    restricting list for cross-task isolation. W-01/W-02.
     let token = RestrictedToken::build(&task_sid)?;
 
     // 4. WFP: default-deny outbound with explicit IP:port permits. W-05.
@@ -208,12 +228,13 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     let filters = build_task_filters(&cfg.network)?;
     let filter_keys = engine.apply_task_filters(&cfg.task_id, &task_sid, &filters)?;
 
-    // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = task SID + SYSTEM. W-04.
+    // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = trusted worker +
+    //    own task SID + SYSTEM. W-04.
     let pipe_name = format!(r"\\.\pipe\xmatr-task-{}", cfg.task_id);
-    let pipe_handle = create_task_pipe(&pipe_name, &task_sid)?;
+    let pipe_handle = create_task_pipe(&pipe_name, &task_sid, &worker_sid)?;
 
-    // 6. Sanitized environment (strip cloud creds / tokens / user paths). W-04.
-    let env_block = build_env_block(&cfg.env);
+    // 6. Sanitized environment plus the own-task pipe endpoint. W-04.
+    let env_block = build_env_block(&cfg.env, &pipe_name);
 
     // 7. Spawn under the restricted token, suspended, then assign to the job and
     //    resume so the process never runs outside the job.
@@ -274,7 +295,7 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
             process_handle: pi.hProcess,
             thread_handle: pi.hThread,
             pid: pi.dwProcessId,
-            job,
+            job: Some(job),
             token,
             engine,
             filter_keys,
@@ -286,12 +307,12 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
 }
 
 #[cfg(windows)]
-fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
-    use std::ptr;
+fn create_task_pipe(name: &str, task_sid: &str, worker_sid: &str) -> Result<HANDLE> {
     let wide = to_wide(name);
+    let sd = sddl_to_security_descriptor(&task_pipe_sddl(task_sid, worker_sid)?)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
+        lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
     let handle = unsafe {
@@ -312,20 +333,29 @@ fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
             unsafe { GetLastError() }
         )));
     }
-    apply_sddl_to_handle(handle, &task_pipe_sddl(task_sid)?)?;
     Ok(handle)
+}
+
+#[cfg(any(windows, test))]
+const TASK_PIPE_ENV: &str = "XMATR_TASK_PIPE";
+
+#[cfg(any(windows, test))]
+fn task_environment(env: &[(String, String)], pipe_name: &str) -> Vec<(String, String)> {
+    let policy = EnvPolicy::default();
+    let mut sanitized: Vec<(String, String)> = policy.sanitize(env).into_iter().cloned().collect();
+    sanitized.push((TASK_PIPE_ENV.into(), pipe_name.into()));
+    sanitized
 }
 
 /// Build the Unicode environment block for CreateProcessAsUserW:
 /// `NAME=VALUE\0` pairs followed by an extra `\0`, UTF-16, sanitized through
 /// the env policy.
 #[cfg(windows)]
-fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
-    let policy = EnvPolicy::default();
+fn build_env_block(env: &[(String, String)], pipe_name: &str) -> Vec<u16> {
     let mut block: Vec<u16> = Vec::new();
-    for (k, v) in policy.sanitize(env) {
+    for (k, v) in task_environment(env, pipe_name) {
         let pair = format!("{k}={v}");
-        block.extend(OsStr::new(&pair).encode_wide());
+        block.extend(pair.encode_utf16());
         block.push(0);
     }
     block.push(0);
@@ -346,20 +376,42 @@ fn to_wide_os(p: &std::path::Path) -> Vec<u16> {
     v
 }
 
-/// Quote argv entries for the Windows command line. Each element is wrapped in
-/// double quotes if it contains whitespace or a quote; embedded quotes are
-/// escaped with backslash.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"');
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // CommandLineToArgvW treats 2n+1 slashes before a quote as n
+                // literal slashes plus an escaped quote.
+                quoted.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.extend(std::iter::repeat('\\').take(backslashes));
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    quoted.extend(std::iter::repeat('\\').take(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn join_command_line(args: &[String]) -> String {
     args.iter()
-        .map(|a| {
-            if a.chars().any(|c| c.is_whitespace() || c == '"') {
-                let escaped = a.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("\"{escaped}\"")
-            } else {
-                a.clone()
-            }
-        })
+        .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -390,6 +442,46 @@ mod tests {
         assert!(line.starts_with("python "));
         assert!(line.contains("\"run task.py\""));
         assert!(line.ends_with(" --x"));
+    }
+
+    #[test]
+    fn command_line_preserves_non_quote_backslashes() {
+        let script = r"$pipeName = $env:XMATR_TASK_PIPE -replace '^\\\.\\pipe\\', ''";
+        let line = join_command_line(&["powershell".into(), "-Command".into(), script.into()]);
+        assert_eq!(line, format!("powershell -Command \"{script}\""));
+
+        let path = r"C:\Windows\System32\whoami.exe";
+        assert_eq!(join_command_line(&[path.into()]), path);
+    }
+
+    #[test]
+    fn command_line_escapes_only_backslashes_adjacent_to_quotes() {
+        assert_eq!(join_command_line(&[String::new()]), "\"\"");
+        assert_eq!(
+            join_command_line(&[r"C:\Program Files\XMATR\".into()]),
+            r#""C:\Program Files\XMATR\\""#
+        );
+        assert_eq!(join_command_line(&[r#"a"b c"#.into()]), r#""a\"b c""#);
+        assert_eq!(join_command_line(&[r#"a\"b c"#.into()]), r#""a\\\"b c""#);
+    }
+
+    #[test]
+    fn own_task_pipe_is_injected_after_env_sanitization() {
+        let env = vec![
+            ("PATH".into(), "C:\\Windows\\System32".into()),
+            (TASK_PIPE_ENV.into(), r"\\.\pipe\attacker-controlled".into()),
+            ("XMATR_TOKEN".into(), "must-not-leak".into()),
+        ];
+        let pipe = r"\\.\pipe\xmatr-task-t-1";
+        let actual = task_environment(&env, pipe);
+        let pipe_values: Vec<_> = actual
+            .iter()
+            .filter(|(key, _)| key == TASK_PIPE_ENV)
+            .collect();
+        assert_eq!(pipe_values.len(), 1);
+        assert_eq!(pipe_values[0].1, pipe);
+        assert!(actual.iter().any(|(key, _)| key == "PATH"));
+        assert!(!actual.iter().any(|(key, _)| key == "XMATR_TOKEN"));
     }
 
     fn valid_launch() -> TaskLaunch {
