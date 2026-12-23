@@ -295,7 +295,7 @@ async fn handle_connection(
         match serde_json::from_str::<Message>(line.trim()) {
             Ok(m) => match m.body {
                 MessageBody::Heartbeat(hb) => {
-                    // B-WP3-2: a heartbeat is only trusted for the node that
+                    // A heartbeat is only trusted for the node that
                     // authenticated this connection. A peer declaring a
                     // different node_id is trying to mutate another node's
                     // registry/DB state — reject it and close the channel.

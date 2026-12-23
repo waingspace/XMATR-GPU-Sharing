@@ -166,7 +166,7 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     db.teardown().await;
 }
 
-/// B-WP3-2 regression: a node that authenticated as A must not be able to mutate
+/// Regression: a node that authenticated as A must not be able to mutate
 /// node B's `nodes` row by sending `Heartbeat{node_id: B}`. The control plane
 /// must reject the mismatched heartbeat and leave B's row untouched.
 #[tokio::test]

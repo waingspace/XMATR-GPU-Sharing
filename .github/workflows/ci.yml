@@ -1,6 +1,6 @@
 name: CI
 
-# Spec 12 (S7) supply-chain baseline:
+# Supply-chain hardening baseline:
 #  - All third-party actions are pinned to a full commit SHA (never a tag or
 #    branch), so a tag update cannot change executed code.
 #  - Top-level `permissions: read-all`; only the SBOM job elevates to write so
@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        # Pinned by digest (spec 12 S3): reproducible, never :latest.
+        # Pinned by digest: reproducible, never :latest.
         image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: xmatr
@@ -49,7 +49,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # Spec 12 (S7): fail early if Cargo.toml drifted from Cargo.lock.
+      # Fail early if Cargo.toml drifted from Cargo.lock.
       - name: verify Cargo.lock is up to date
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: fmt
@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0 # entire history, not just the working tree (spec 12 S7)
+          fetch-depth: 0 # entire history, not just the working tree
       # Invoke trufflehog directly (image pinned by digest) so every trigger
       # scans the full history; the action's base..head mode only covers the PR
       # diff. --only-verified suppresses false positives; --fail makes any

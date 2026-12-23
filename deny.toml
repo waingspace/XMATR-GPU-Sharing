@@ -1,4 +1,4 @@
-# cargo-deny supply-chain policy (spec 12, S7).
+# cargo-deny supply-chain policy.
 #
 # Vulnerability advisories always fail CI. The two `ignore` entries below are
 # tracked unmaintained-crate exceptions: each is a real finding, but migrating

@@ -34,7 +34,7 @@ DEV_TEMPLATE_PUBLISHER_KEY = (
     "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae"
 )
 
-#: Top-level fields every manifest must declare (07 附录 A + 17 §1). Mirrors
+#: Top-level fields every manifest must declare. Mirrors
 #: ``REQUIRED_FIELDS`` in the Rust crate so the two validators agree.
 REQUIRED_FIELDS = (
     "template_id",
