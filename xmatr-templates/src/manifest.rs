@@ -145,6 +145,20 @@ impl TemplateManifest {
             .expect("publisher validated present")
     }
 
+    pub fn validate_input(&self, input: &Value) -> Result<()> {
+        let schema = self
+            .doc
+            .get("input_schema")
+            .expect("input_schema validated present");
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(schema)
+            .map_err(|e| Error::Manifest(format!("invalid input_schema: {e}")))?;
+        validator
+            .validate(input)
+            .map_err(|e| Error::InvalidInput(e.to_string()))
+    }
+
     /// Deterministic bytes that are signed: the manifest document with
     /// `signature` removed, canonicalized (recursively sorted object keys,
     /// compact separators).

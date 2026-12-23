@@ -65,7 +65,7 @@ params/input/output paths supplied via environment variables:
 
 ```sh
 # gpu.benchmark.v1
-XMATR_PARAMS='{"duration_seconds":1,"precision":"fp32"}' \
+XMATR_PARAMS='{}' \
 XMATR_OUTPUT_DIR=./out \
 PYTHONPATH=templates/gpu.benchmark.v1 \
 python3 -m xmatr_templates.gpu_benchmark

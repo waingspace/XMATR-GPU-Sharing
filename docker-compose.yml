@@ -110,7 +110,7 @@ services:
       # PRODUCTION (S5): you MUST set XMATR_TEMPLATE_PUBLISHER_KEYS in .env to
       # your own publisher public keys. Leaving it unset falls back to the
       # public dev key baked into this repo, which trusts dev-signed manifests.
-      XMATR_TEMPLATE_PUBLISHER_KEYS: ${XMATR_TEMPLATE_PUBLISHER_KEYS:-d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae}
+      XMATR_TEMPLATE_PUBLISHER_KEYS: ${XMATR_TEMPLATE_PUBLISHER_KEYS:-e411db55b3d2de95300c68c93afc56a89b942501a18f09ea14b2ae33b2c4da90}
       XMATR_ALLOW_QUEUE_FALLBACK: ${XMATR_ALLOW_QUEUE_FALLBACK:-false}
       RUST_LOG: ${RUST_LOG:-info}
     ports:

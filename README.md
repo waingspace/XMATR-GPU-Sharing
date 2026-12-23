@@ -198,10 +198,11 @@ optional `LeaseAssign` / `NodeRegister` fields are accepted and echoed but not
 yet semantically modeled. Known deferrals tracked for later work packages:
 
 - **WP-5 (done)**: `POST /v1/tasks` validates `template_id` against a signed,
-  publisher-trusted template catalog; unknown/missing templates are rejected
-  with `TASK_TEMPLATE_NOT_FOUND` / `TASK_TEMPLATE_REQUIRED`. Two signed
-  templates ship under `templates/` and the `xmatr-sdk` Python client verifies
-  their signatures cross-language.
+  publisher-trusted template catalog and validates task input against the
+  manifest `input_schema`; unknown/missing templates and invalid input are
+  rejected with `TASK_TEMPLATE_NOT_FOUND` / `TASK_TEMPLATE_REQUIRED` /
+  `TASK_INPUT_INVALID_SCHEMA`. Two signed templates ship under `templates/`
+  and the `xmatr-sdk` Python client verifies their signatures cross-language.
 - **S6 / WP-6**: `scripts/gen_certs.sh` enforces `CA:FALSE` and random serials on
   leaf certs for local dev, and now issues the node client cert through the
   `xmatr-certgen` binary (rcgen) so its CN can be the full-length `node_id`
@@ -218,7 +219,7 @@ A2000 Windows node (run on a real Windows node):
 | :--- | :--- | :--- |
 | `cargo fmt` / `clippy` / `test` / `build` | pass (RC=0) | — |
 | `xmatr-sdk` tests (incl. cross-language manifest verify, `verify_ssl=False` rejected) | pass | — |
-| E2E submit → verify → execute → report (`scripts/e2e_wp5.py`) | pass | — |
+| E2E submit → verify → execute → report (`scripts/e2e_wp5.py`) | pass (skeleton smoke; scheduler/node bypassed) | — |
 | Template runtime command execution | pass (CPU fallback for `gpu.benchmark.v1`; Pillow transform for `image.transform.v1`) | — |
 | `#[cfg(windows)]` supervisor code compile + run | not compiled (no Windows target) | required (Windows node) |
 | `verify_w01_w10.ps1` W-01..W-10 behavior, WFP mTLS 8091, CUDA soft-limit | not run | required (Windows node) |

@@ -31,7 +31,7 @@ MANIFEST_SCHEMA_VERSION = "1.0"
 #: ``DEV_TEMPLATE_PUBLISHER_KEY`` in the Rust catalog; it signs the two
 #: manifests shipped under ``templates/``. Only the public half is here.
 DEV_TEMPLATE_PUBLISHER_KEY = (
-    "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae"
+    "e411db55b3d2de95300c68c93afc56a89b942501a18f09ea14b2ae33b2c4da90"
 )
 
 #: Top-level fields every manifest must declare. Mirrors
