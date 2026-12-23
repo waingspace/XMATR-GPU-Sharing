@@ -121,32 +121,48 @@ jobs:
           ignore-unfixed: true
 
   image-sign:
-    name: image (build + push + keyless OIDC sign)
+    name: image (build + keyless OIDC sign + verify)
     runs-on: ubuntu-latest
-    # Minimal privilege: only this job elevates. id-token lets cosign request the
-    # Sigstore OIDC token (keyless signing, no long-lived SIGNING_KEY secret);
-    # packages lets it push to GHCR with the per-run GITHUB_TOKEN.
+    # Minimal privilege: only this job elevates. id-token: write lets cosign
+    # request the Sigstore OIDC token for keyless signing (no long-lived
+    # SIGNING_KEY secret); packages: write is used only when publishing the
+    # signed image to GHCR, which happens on push to main/tags — never from a
+    # pull request (GHCR does not allow package publishing from PR tokens).
     permissions:
       contents: read
       id-token: write
       packages: write
     env:
-      IMAGE: ghcr.io/waingspace/xmatr-control-plane
+      LOCAL_IMAGE: localhost:5000/xmatr-control-plane
+      GHCR_IMAGE: ghcr.io/waingspace/xmatr-control-plane
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # An ephemeral local registry gives every PR run a registry to sign
+      # against, so the keyless OIDC sign + verify flow is exercised on the PR
+      # (producing a verifiable Rekor entry) without publishing to GHCR.
+      - name: start local registry
+        run: docker run -d -p 5000:5000 --restart=always --name registry registry:2
       - name: build image
-        run: docker build -t "${IMAGE}:${{ github.sha }}" .
-      - name: log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: push image
-        run: docker push "${IMAGE}:${{ github.sha }}"
+        run: docker build -t "${LOCAL_IMAGE}:${{ github.sha }}" .
+      - name: push to local registry
+        run: docker push "${LOCAL_IMAGE}:${{ github.sha }}"
       - name: install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: sign image (keyless / OIDC)
-        run: cosign sign --yes "${IMAGE}:${{ github.sha }}"
-      - name: verify signature
+        run: cosign sign --yes "${LOCAL_IMAGE}:${{ github.sha }}"
+      - name: verify keyless signature
         run: |
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity-regexp "https://github.com/waingspace/XMATR-GPU-Sharing/.github/workflows/.*" \
-            "${IMAGE}:${{ github.sha }}"
+            "${LOCAL_IMAGE}:${{ github.sha }}"
+      # Publish the signed image to GHCR only on push to main / version tags.
+      - name: log in to GHCR
+        if: github.event_name == 'push'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: publish signed image to GHCR (main / tags)
+        if: github.event_name == 'push'
+        run: |
+          docker tag "${LOCAL_IMAGE}:${{ github.sha }}" "${GHCR_IMAGE}:${{ github.sha }}"
+          docker push "${GHCR_IMAGE}:${{ github.sha }}"
+          cosign sign --yes "${GHCR_IMAGE}:${{ github.sha }}"
