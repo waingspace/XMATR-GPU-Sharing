@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 
 /// Task queue the scheduler consumes. `pop` blocks until a task id is
 /// available; implementations are allowed to lose data on crash (the durable
-/// source of truth is PostgreSQL, rebuilt by WP-2's outbox — see 09-数据模型).
+/// source of truth is PostgreSQL, rebuilt by WP-2's outbox — see the data model).
 #[async_trait]
 pub trait TaskQueue: Send + Sync {
     async fn push(&self, task_id: &str) -> Result<()>;

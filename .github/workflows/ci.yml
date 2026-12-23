@@ -1,17 +1,33 @@
 name: CI
 
+# Supply-chain hardening baseline:
+#  - All third-party actions are pinned to a full commit SHA (never a tag or
+#    branch), so a tag update cannot change executed code.
+#  - Top-level `permissions: read-all`; only the SBOM job elevates to write so
+#    it can upload its artifact.
+#  - Images used by CI services are pinned by digest.
+#  - Gates: lockfile drift, fmt, clippy (-D warnings), build, test, cargo-deny
+#    (advisories/licenses/bans/sources), trufflehog full-history secret scan,
+#    SBOM generation, and a Trivy scan of the built image.
+permissions: read-all
+
 on:
   push:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
-    name: rust (fmt / clippy / build / test)
+    name: rust (fmt / lockfile / clippy / build / test)
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        # Pinned by digest: reproducible, never :latest.
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: xmatr
           POSTGRES_PASSWORD: xmatr
@@ -28,11 +44,14 @@ jobs:
       # isolated throwaway schema and never touch real data. Unset, they skip.
       XMATR_TEST_DATABASE_URL: postgres://xmatr:xmatr@127.0.0.1:5432/xmatr
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Fail early if Cargo.toml drifted from Cargo.lock.
+      - name: verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -41,7 +60,109 @@ jobs:
         run: cargo build --all-targets
       - name: test
         run: cargo test
-      - name: install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: audit
-        run: cargo audit
+
+  deny:
+    name: cargo-deny (advisories / licenses / bans / sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # deny.toml is auto-discovered at the workspace root. See deny.toml for
+      # the tracked unmaintained-crate exceptions; any new advisory fails.
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  secrets:
+    name: trufflehog (full-history secret scan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # entire history, not just the working tree
+      # Invoke trufflehog directly (image pinned by digest) so every trigger
+      # scans the full history; the action's base..head mode only covers the PR
+      # diff. --only-verified suppresses false positives; --fail makes any
+      # verified finding break the build.
+      - name: trufflehog
+        run: |
+          docker run --rm -v "${PWD}:/repo" -w /repo \
+            ghcr.io/trufflesecurity/trufflehog@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf \
+            git file:///repo --fail --no-update --only-verified
+
+  sbom:
+    name: SBOM (syft)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # required to upload the SBOM artifact
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          format: spdx-json
+          output-file: xmatr-sbom.spdx.json
+          upload-artifact: true
+
+  image-scan:
+    name: image (build + trivy scan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: build image
+        run: docker build -t xmatr/api:ci .
+      - name: trivy image scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: xmatr/api:ci
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+  image-sign:
+    name: image (build + keyless OIDC sign + verify)
+    runs-on: ubuntu-latest
+    # Minimal privilege: only this job elevates. id-token: write lets cosign
+    # request the Sigstore OIDC token for keyless signing (no long-lived
+    # SIGNING_KEY secret); packages: write is used only when publishing the
+    # signed image to GHCR, which happens on push to main/tags — never from a
+    # pull request (GHCR does not allow package publishing from PR tokens).
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      LOCAL_IMAGE: localhost:5000/xmatr-control-plane
+      GHCR_IMAGE: ghcr.io/waingspace/xmatr-control-plane
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # An ephemeral local registry gives every PR run a registry to sign
+      # against, so the keyless OIDC sign + verify flow is exercised on the PR
+      # (producing a verifiable Rekor entry) without publishing to GHCR.
+      - name: start local registry
+        run: docker run -d -p 5000:5000 --restart=always --name registry registry:2
+      - name: build image
+        run: docker build -t "${LOCAL_IMAGE}:${{ github.sha }}" .
+      - name: push to local registry
+        run: docker push "${LOCAL_IMAGE}:${{ github.sha }}"
+      - name: install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: sign image (keyless / OIDC)
+        run: cosign sign --yes "${LOCAL_IMAGE}:${{ github.sha }}"
+      - name: verify keyless signature
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "https://github.com/waingspace/XMATR-GPU-Sharing/.github/workflows/.*" \
+            "${LOCAL_IMAGE}:${{ github.sha }}"
+      # Publish the signed image to GHCR only on push to main / version tags.
+      - name: log in to GHCR
+        if: github.event_name == 'push'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: publish signed image to GHCR (main / tags)
+        if: github.event_name == 'push'
+        run: |
+          docker tag "${LOCAL_IMAGE}:${{ github.sha }}" "${GHCR_IMAGE}:${{ github.sha }}"
+          docker push "${GHCR_IMAGE}:${{ github.sha }}"
+          cosign sign --yes "${GHCR_IMAGE}:${{ github.sha }}"

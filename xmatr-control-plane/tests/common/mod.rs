@@ -21,7 +21,7 @@ use xmatr_control_plane::tls;
 use xmatr_control_plane::tls::PeerCert;
 
 /// A node identity: the ed25519 key whose public key is embedded in `node_id`,
-/// matching 01 附录 B / 08 注册校验②.
+/// matching the node identity-binding / registration validation rules.
 pub struct NodeIdentity {
     pub node_id: String,
     signing_key: Ed25519KeyPair,
@@ -140,7 +140,7 @@ pub fn make_certs() -> TestCerts {
         "127.0.0.1",
         ExtendedKeyUsagePurpose::ServerAuth,
     );
-    // Client cert CN is bound to the node identity (01 附录 B).
+    // Client cert CN is bound to the node identity.
     let (client_cert, client_key) = issue(
         &ca_cert,
         &ca_key,

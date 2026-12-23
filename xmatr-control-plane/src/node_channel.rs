@@ -51,7 +51,7 @@ pub async fn run(
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(e) = handle_connection(stream, acceptor, registry, db).await {
-                        // Connection-level security events (08): a failed TLS
+                        // Connection-level security events: a failed TLS
                         // handshake or a read timeout is anomalous for an
                         // authenticated node channel and is logged at warn.
                         // Normal disconnects stay at debug. The raw error body
@@ -96,7 +96,7 @@ async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
     Ok(n)
 }
 
-/// Severity a connection-end error is logged at (08). A failed TLS handshake
+/// Severity a connection-end error is logged at. A failed TLS handshake
 /// or a read timeout on the authenticated node channel is anomalous → warn;
 /// everything else is a normal disconnect → debug.
 #[derive(Debug, PartialEq, Eq)]
@@ -128,7 +128,7 @@ async fn handle_connection(
     // A failed TLS handshake (no client cert, untrusted CA, protocol error,
     // ...) surfaces from `acceptor.accept` as an io::Error. Map it to
     // `Error::Tls` so connection-end logging classifies it as a security
-    // event at warn! (08) instead of an ordinary io error at debug!.
+    // event at warn! instead of an ordinary io error at debug!.
     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
         .await
         .map_err(|_| Error::Tls("mTLS handshake timed out".into()))?
@@ -166,7 +166,7 @@ async fn handle_connection(
         }
     };
 
-    // ---- B1: identity binding checks (01 附录 B, 08 注册校验) ----
+    // ---- B1: identity binding checks ----
     // S14: require explicit clientAuth EKU (rustls treats it as required-if-present).
     if !peer.client_auth {
         warn!(
@@ -295,7 +295,7 @@ async fn handle_connection(
         match serde_json::from_str::<Message>(line.trim()) {
             Ok(m) => match m.body {
                 MessageBody::Heartbeat(hb) => {
-                    // B-WP3-2: a heartbeat is only trusted for the node that
+                    // A heartbeat is only trusted for the node that
                     // authenticated this connection. A peer declaring a
                     // different node_id is trying to mutate another node's
                     // registry/DB state — reject it and close the channel.

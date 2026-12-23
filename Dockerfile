@@ -25,6 +25,7 @@ COPY xmatr-protocol ./xmatr-protocol
 COPY xmatr-control-plane ./xmatr-control-plane
 COPY xmatr-templates ./xmatr-templates
 COPY xmatr-node ./xmatr-node
+COPY xmatr-certgen ./xmatr-certgen
 COPY templates ./templates
 COPY infra ./infra
 

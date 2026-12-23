@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   Drives `xmatr-node supervisor run` probes under full isolation and asserts
-  each acceptance item from 19-Windows节点隔离实现规范.md §4.
+  each Windows node isolation acceptance criterion.
 
   Run ELEVATED. With -InstallSublayer the script registers the XMATR WFP
   sublayer once (delegated to the worker account); otherwise

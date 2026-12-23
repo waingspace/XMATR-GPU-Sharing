@@ -1,4 +1,4 @@
-//! Portable isolation policy for the Supervisor (19-Windows节点隔离实现规范).
+//! Portable isolation policy for the Supervisor (Windows node isolation design).
 //!
 //! Everything in this module is platform-agnostic: it validates and shapes the
 //! configuration the Windows executor consumes, so the security rules can be
@@ -207,7 +207,7 @@ impl Endpoint {
             }
             // P0 WFP enforcement is IPv4-only (A2000 LAN). Reject IPv6 here rather
             // than silently emitting a PERMIT filter with no remote-address
-            // condition (which would widen the allowlist). See B-WP4-2.
+            // condition (which would widen the allowlist).
             IpAddr::V6(_) => return Err(EndpointError::Ipv6NotSupported(s.to_string())),
             _ => {}
         }
@@ -262,7 +262,7 @@ impl NetworkPolicy {
 
 /// Environment-variable policy passed to the Runtime: only whitelisted names
 /// are inherited; anything matching the denylist is stripped even if a caller
-/// tries to inject it (§3: remove cloud credentials, proxy creds, control-plane
+/// tries to inject it (remove cloud credentials, proxy creds, control-plane
 /// tokens, user directory paths).
 #[derive(Debug, Clone)]
 pub struct EnvPolicy {
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn endpoint_rejects_ipv6_rather_than_silently_skipping() {
         // IPv6 must be rejected at the policy layer so the WFP builder can never
-        // emit a PERMIT filter with no remote-address condition (B-WP4-2).
+        // emit a PERMIT filter with no remote-address condition.
         for v6 in [
             "[2001:db8::1]:443",
             "[::1]:8091",

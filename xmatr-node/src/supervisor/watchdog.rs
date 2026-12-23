@@ -20,7 +20,7 @@ pub const EXIT_DURATION_LIMIT: u32 = 103;
 
 /// True when the wall-clock elapsed since `started_at` has reached `max_seconds`.
 /// Enforced independently of the Job's `PerJobUserTimeLimit` (which only counts
-/// user-mode CPU time and would let a sleeping task run forever) — B-WP4-3.
+/// user-mode CPU time and would let a sleeping task run forever).
 pub fn wall_clock_exceeded(started_at: Instant, max_seconds: u64) -> bool {
     if max_seconds == 0 {
         return true;
@@ -95,7 +95,7 @@ pub struct WatchdogConfig {
     pub max_disk_mb: u64,
     pub max_vram_mb: u64,
     /// Wall-clock cap in seconds; enforced by the watchdog independently of the
-    /// Job's CPU-time limit (B-WP4-3).
+    /// Job's CPU-time limit (wall-clock cap).
     pub max_duration_seconds: u64,
 }
 
@@ -146,7 +146,7 @@ impl Watchdog {
             while !stop_clone.load(Ordering::Relaxed) {
                 // Wall-clock deadline (W-07): independent of PerJobUserTimeLimit,
                 // which only counts user-mode CPU time and would let a sleeping
-                // task run past its cap (B-WP4-3).
+                // task run past its cap.
                 if wall_clock_exceeded(started_at, config.max_duration_seconds) {
                     tracing::warn!(
                         task_pid = pid,

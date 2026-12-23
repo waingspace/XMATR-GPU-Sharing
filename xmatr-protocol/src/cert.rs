@@ -81,7 +81,7 @@ pub struct PeerCert {
     /// Whether the EKU extension includes `clientAuth`.
     pub client_auth: bool,
     /// Certificate `notAfter` as UTC, if parseable. Persisted to
-    /// `nodes.cert_not_after` so expiry can be tracked (09, 08 注册校验④).
+    /// `nodes.cert_not_after` so expiry can be tracked (data model / registration validation).
     pub not_after: Option<DateTime<Utc>>,
 }
 

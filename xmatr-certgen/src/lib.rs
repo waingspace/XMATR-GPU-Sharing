@@ -121,7 +121,7 @@ fn issue_leaf(
     let mut params = CertificateParams::new(sans)?;
     params.distinguished_name = dn;
     // ExplicitNoCa writes basicConstraints = critical, CA:FALSE on the leaf
-    // (NoCa omits the extension entirely). 08 注册校验③ requires CA:FALSE on
+    // (NoCa omits the extension entirely). Registration validation requires CA:FALSE on
     // node/server leaf certs; this matches what the pre-rcgen openssl script
     // emitted so switching issuance tooling does not regress the constraint.
     params.is_ca = IsCa::ExplicitNoCa;
@@ -314,7 +314,7 @@ mod tests {
     use xmatr_protocol::cert::{cert_fingerprint_sha256, read_certs, PeerCert};
 
     /// Assert a leaf cert carries `basicConstraints = critical, CA:FALSE`
-    /// (08 注册校验③). Guards against rcgen's `IsCa::NoCa` (which omits the
+    /// (registration validation). Guards against rcgen's `IsCa::NoCa` (which omits the
     /// extension) silently regressing the constraint.
     fn assert_leaf_ca_false(der: &[u8]) {
         let (_, cert) = parse_x509_certificate(der).expect("parse leaf cert der");
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(peer.common_name.as_deref(), Some(identity.node_id.as_str()));
         // S14: clientAuth EKU required.
         assert!(peer.client_auth, "node cert must carry clientAuth EKU");
-        // 08 注册校验③: leaf must be CA:FALSE (basicConstraints critical).
+        // Registration validation: leaf must be CA:FALSE (basicConstraints critical).
         assert_leaf_ca_false(der.as_ref());
         // The node cert chains to the CA that issued it.
         assert_leaf_chains_to_ca(ca.cert.der().as_ref(), der.as_ref());
@@ -426,7 +426,7 @@ mod tests {
         let der = server.cert.der();
         let peer = PeerCert::from_der(der.as_ref()).expect("parse server cert");
         assert!(!peer.client_auth, "server cert must not claim clientAuth");
-        // 08 注册校验③: server leaf must also be CA:FALSE (shared issue_leaf).
+        // Registration validation: server leaf must also be CA:FALSE (shared issue_leaf).
         assert_leaf_ca_false(der.as_ref());
         assert_leaf_chains_to_ca(ca.cert.der().as_ref(), der.as_ref());
     }

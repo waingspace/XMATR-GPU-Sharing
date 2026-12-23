@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn no_permit_filter_is_emitted_without_an_ipv4_remote() {
-        // B-WP4-2: a PERMIT must always carry an explicit IPv4 remote address
+        // A PERMIT must always carry an explicit IPv4 remote address
         // and a non-zero port, so the Win32 layer can never materialize a
         // 0-condition (machine-wide) PERMIT. IPv6 is rejected at parse time,
         // so only IPv4 remotes reach this builder.
@@ -244,7 +244,7 @@ mod windows {
     /// RAII wrapper around an open Fwpm engine. The runtime uses a DYNAMIC
     /// session (filters auto-removed on close/crash → W-10); the elevated
     /// installer uses a PERSISTENT session so the sublayer survives process exit
-    /// (B-WP4-1).
+    /// (persistent sublayer).
     pub struct WfpEngine {
         handle: HANDLE,
     }
@@ -259,7 +259,7 @@ mod windows {
 
         /// Open with a non-dynamic (persistent) session: objects added persist
         /// after the handle closes. Used once, elevated, by `install-sublayer`
-        /// to register the XMATR sublayer with a delegated SD (B-WP4-1).
+        /// to register the XMATR sublayer with a delegated SD (persistent sublayer).
         pub fn open_persistent() -> Result<Self> {
             Self::open(None)
         }
@@ -288,7 +288,7 @@ mod windows {
         /// worker account add/remove rights inside the sublayer, so the
         /// non-admin runtime can manage per-task filters without machine-wide
         /// WFP access. Must be called through a PERSISTENT engine so the
-        /// sublayer survives the installer exit (B-WP4-1).
+        /// sublayer survives the installer exit (persistent sublayer).
         pub fn ensure_sublayer(&self, worker_sid: &str) -> Result<()> {
             let name = to_wide("XMATR Task Isolation");
             let desc = to_wide("Per-task outbound permit/block sublayer");
@@ -315,7 +315,7 @@ mod windows {
         }
 
         /// Add the per-task permit/block filters, each scoped to `task_sid` via
-        /// an ALE user-id condition (B-WP4-2). Returns the filter keys so the
+        /// an ALE user-id condition (per-task scoping). Returns the filter keys so the
         /// caller can delete them on cleanup. All filters are added in a single
         /// transaction.
         pub fn apply_task_filters(
@@ -359,7 +359,7 @@ mod windows {
             // self-relative SD granting only the task SID. WFP performs an access
             // check against the flow's token; a different task's token (different
             // restricting SID) is denied, so XMATR filters never apply
-            // machine-wide or to another task (B-WP4-2).
+            // machine-wide or to another task.
             let user_sddl = format!("D:(A;;GA;;;{task_sid})");
             let (user_buf, mut user_blob) = self_relative_sd_blob(&user_sddl)?;
             let mut cond_user = unsafe { mem::zeroed::<FWPM_FILTER_CONDITION0>() };
@@ -400,7 +400,7 @@ mod windows {
                 }
                 // IPv6 is rejected at Endpoint::parse, so a PERMIT cannot arrive
                 // here without IPv4 remote conditions. Defensive guard: never
-                // emit a PERMIT with no remote conditions (B-WP4-2).
+                // emit a PERMIT with no remote conditions.
             }
             if filter.is_permit() && remote_conditions == 0 {
                 return Err(Error::Policy(format!(

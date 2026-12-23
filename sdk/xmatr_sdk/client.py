@@ -20,7 +20,7 @@ from .signing import DEV_TEMPLATE_PUBLISHER_KEY, verify_manifest
 
 @dataclass
 class TaskRequest:
-    """A task submission request (07 附录 B).
+    """A task submission request.
 
     Attributes:
         template_id: Signed template id from the catalog.
