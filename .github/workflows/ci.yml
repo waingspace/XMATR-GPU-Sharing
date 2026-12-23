@@ -119,3 +119,34 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: "1"
           ignore-unfixed: true
+
+  image-sign:
+    name: image (build + push + keyless OIDC sign)
+    runs-on: ubuntu-latest
+    # Minimal privilege: only this job elevates. id-token lets cosign request the
+    # Sigstore OIDC token (keyless signing, no long-lived SIGNING_KEY secret);
+    # packages lets it push to GHCR with the per-run GITHUB_TOKEN.
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/waingspace/xmatr-control-plane
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: build image
+        run: docker build -t "${IMAGE}:${{ github.sha }}" .
+      - name: log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: push image
+        run: docker push "${IMAGE}:${{ github.sha }}"
+      - name: install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: sign image (keyless / OIDC)
+        run: cosign sign --yes "${IMAGE}:${{ github.sha }}"
+      - name: verify signature
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "https://github.com/waingspace/XMATR-GPU-Sharing/.github/workflows/.*" \
+            "${IMAGE}:${{ github.sha }}"
