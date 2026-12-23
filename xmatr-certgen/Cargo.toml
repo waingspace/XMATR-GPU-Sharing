@@ -22,3 +22,6 @@ ring = "0.17"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 time = "0.3"
+
+[dev-dependencies]
+x509-parser = "0.16"

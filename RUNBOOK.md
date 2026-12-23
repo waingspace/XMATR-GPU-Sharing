@@ -13,9 +13,10 @@ internal platform parameters.
 ```sh
 cp .env.example .env            # fill in REQUIRED values (XMATR_API_HOST,
                                 # POSTGRES_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY)
-sudo ./scripts/gen_certs.sh     # writes certs/{ca,server}.{crt,key}; sets
-                                # certs/server.key to group 10001 / 0640 so the
-                                # non-root api container (uid 10001) can read it
+sudo ./scripts/gen_certs.sh     # writes certs/{ca,server,node}.{crt,key} +
+                                # certs/node-identity.key; sets certs/server.key
+                                # to group 10001 / 0640 so the non-root api
+                                # container (uid 10001) can read it
 docker compose up -d
 docker compose ps               # all services healthy
 curl -s http://127.0.0.1:8090/health

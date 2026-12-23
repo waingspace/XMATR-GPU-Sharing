@@ -92,6 +92,15 @@ async fn scheduler_requeues_when_node_channel_is_gone() {
     // `pick_for` selects it, but `registry.send` must fail.
     drop(node_rx);
 
+    // S1: pin the precondition — node-1 is still picked, so this exercises the
+    // dead-channel requeue branch rather than the no-node branch. If pick_for
+    // ever returned None for a dead-but-listed channel, this test would silently
+    // stop covering the target branch.
+    assert_eq!(
+        registry.pick_for("task-001").await.as_deref(),
+        Some("node-1")
+    );
+
     let scheduler = Scheduler::new(queue.clone(), registry);
     queue.push("task-001").await.unwrap();
 

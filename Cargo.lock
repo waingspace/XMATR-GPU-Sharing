@@ -3031,6 +3031,7 @@ dependencies = [
  "ring",
  "thiserror 2.0.21",
  "time",
+ "x509-parser",
  "xmatr-protocol",
 ]
 

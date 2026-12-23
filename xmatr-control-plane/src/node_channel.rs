@@ -57,14 +57,16 @@ pub async fn run(
                         // Normal disconnects stay at debug. The raw error body
                         // is intentionally not echoed for the warn cases, to
                         // avoid logging any peer-supplied material.
-                        match &e {
-                            Error::Tls(_) => {
+                        match connection_end_severity(&e) {
+                            ConnectionEndSeverity::WarnTls => {
                                 warn!(peer = %peer, "node connection ended: TLS handshake failed")
                             }
-                            Error::Protocol(msg) if msg.contains("read timed out") => {
+                            ConnectionEndSeverity::WarnReadTimeout => {
                                 warn!(peer = %peer, "node connection ended: read timed out")
                             }
-                            _ => debug!(peer = %peer, error = %e, "node connection ended"),
+                            ConnectionEndSeverity::Debug => {
+                                debug!(peer = %peer, error = %e, "node connection ended")
+                            }
                         }
                     }
                 });
@@ -94,15 +96,43 @@ async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
     Ok(n)
 }
 
+/// Severity a connection-end error is logged at (08). A failed TLS handshake
+/// or a read timeout on the authenticated node channel is anomalous → warn;
+/// everything else is a normal disconnect → debug.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionEndSeverity {
+    WarnTls,
+    WarnReadTimeout,
+    Debug,
+}
+
+/// Classify a connection-end error into [`ConnectionEndSeverity`]. The raw
+/// error body is never echoed for the warn cases, so peer-supplied material
+/// cannot leak into logs.
+pub(crate) fn connection_end_severity(e: &Error) -> ConnectionEndSeverity {
+    match e {
+        Error::Tls(_) => ConnectionEndSeverity::WarnTls,
+        Error::Protocol(msg) if msg.contains("read timed out") => {
+            ConnectionEndSeverity::WarnReadTimeout
+        }
+        _ => ConnectionEndSeverity::Debug,
+    }
+}
+
 async fn handle_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     registry: NodeRegistry,
     db: Option<Arc<sqlx::PgPool>>,
 ) -> Result<()> {
+    // A failed TLS handshake (no client cert, untrusted CA, protocol error,
+    // ...) surfaces from `acceptor.accept` as an io::Error. Map it to
+    // `Error::Tls` so connection-end logging classifies it as a security
+    // event at warn! (08) instead of an ordinary io error at debug!.
     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
         .await
-        .map_err(|_| Error::Tls("mTLS handshake timed out".into()))??;
+        .map_err(|_| Error::Tls("mTLS handshake timed out".into()))?
+        .map_err(|e| Error::Tls(format!("mTLS handshake failed: {}", e.kind())))?;
 
     let (peer_cert_der, peer_fp) = {
         let (_, conn) = tls.get_ref();
@@ -302,4 +332,52 @@ async fn handle_connection(
     }
     let _ = writer_handle.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_handshake_errors_are_warn() {
+        // Both the handshake-timeout path and the acceptor.accept failure path
+        // (no client cert, untrusted CA, ...) map to Error::Tls → warn.
+        assert_eq!(
+            connection_end_severity(&Error::Tls("mTLS handshake timed out".into())),
+            ConnectionEndSeverity::WarnTls
+        );
+        assert_eq!(
+            connection_end_severity(&Error::Tls("peer sent no certificates".into())),
+            ConnectionEndSeverity::WarnTls
+        );
+    }
+
+    #[test]
+    fn read_timeout_is_warn_but_other_protocol_errors_are_debug() {
+        assert_eq!(
+            connection_end_severity(&Error::Protocol("node channel read timed out".into())),
+            ConnectionEndSeverity::WarnReadTimeout
+        );
+        assert_eq!(
+            connection_end_severity(&Error::Protocol(
+                "expected NODE_REGISTER, got Heartbeat".into()
+            )),
+            ConnectionEndSeverity::Debug
+        );
+    }
+
+    #[test]
+    fn io_and_other_errors_are_debug() {
+        assert_eq!(
+            connection_end_severity(&Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer reset"
+            ))),
+            ConnectionEndSeverity::Debug
+        );
+        assert_eq!(
+            connection_end_severity(&Error::NotFound("task".into())),
+            ConnectionEndSeverity::Debug
+        );
+    }
 }

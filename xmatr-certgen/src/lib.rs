@@ -120,7 +120,11 @@ fn issue_leaf(
     dn.push(DnType::CommonName, cn);
     let mut params = CertificateParams::new(sans)?;
     params.distinguished_name = dn;
-    params.is_ca = IsCa::NoCa;
+    // ExplicitNoCa writes basicConstraints = critical, CA:FALSE on the leaf
+    // (NoCa omits the extension entirely). 08 注册校验③ requires CA:FALSE on
+    // node/server leaf certs; this matches what the pre-rcgen openssl script
+    // emitted so switching issuance tooling does not regress the constraint.
+    params.is_ca = IsCa::ExplicitNoCa;
     params.extended_key_usages = vec![eku];
     params.key_usages = key_usages;
     let (nb, na) = validity(LEAF_VALIDITY_DAYS);
@@ -164,12 +168,18 @@ pub fn generate_node_identity() -> NodeIdentity {
     }
 }
 
-/// Validate a caller-supplied `node_id` (prefix + 64 lowercase hex).
+/// Validate a caller-supplied `node_id` (prefix + 64 lowercase hex). Only
+/// lowercase hex is accepted: `node_id_from_pubkey` always emits lowercase, so
+/// an uppercase id could never match a node's derived identity and would only
+/// produce a confusing CN-mismatch rejection at registration time.
 pub fn validate_node_id(node_id: &str) -> Result<()> {
     let hex_part = node_id
         .strip_prefix(NODE_ID_PREFIX)
         .ok_or_else(|| Error::InvalidNodeId(node_id.to_string()))?;
-    if hex_part.len() != 64 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+    if hex_part.len() != 64
+        || hex_part.bytes().any(|b| !b.is_ascii_hexdigit())
+        || hex_part.chars().any(|c| c.is_ascii_uppercase())
+    {
         return Err(Error::InvalidNodeId(node_id.to_string()));
     }
     Ok(())
@@ -300,7 +310,38 @@ pub fn generate(out_dir: &Path, node_id: Option<&str>) -> Result<GeneratedArtifa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x509_parser::parse_x509_certificate;
     use xmatr_protocol::cert::{cert_fingerprint_sha256, read_certs, PeerCert};
+
+    /// Assert a leaf cert carries `basicConstraints = critical, CA:FALSE`
+    /// (08 注册校验③). Guards against rcgen's `IsCa::NoCa` (which omits the
+    /// extension) silently regressing the constraint.
+    fn assert_leaf_ca_false(der: &[u8]) {
+        let (_, cert) = parse_x509_certificate(der).expect("parse leaf cert der");
+        let mut found = false;
+        for ext in cert.extensions() {
+            if let x509_parser::extensions::ParsedExtension::BasicConstraints(bc) =
+                ext.parsed_extension()
+            {
+                assert!(
+                    ext.critical,
+                    "basicConstraints must be critical on a leaf cert"
+                );
+                assert!(!bc.ca, "leaf cert must declare CA:FALSE");
+                found = true;
+            }
+        }
+        assert!(found, "leaf cert is missing basicConstraints extension");
+    }
+
+    /// Assert `leaf_der` is signed by `ca_der` (signature-chain validation),
+    /// proving a leaf issued against a reused CA actually chains to it.
+    fn assert_leaf_chains_to_ca(ca_der: &[u8], leaf_der: &[u8]) {
+        let (_, ca) = parse_x509_certificate(ca_der).expect("parse ca der");
+        let (_, leaf) = parse_x509_certificate(leaf_der).expect("parse leaf der");
+        leaf.verify_signature(Some(ca.public_key()))
+            .expect("leaf signature must verify against the CA public key");
+    }
 
     fn parse_cert_file(path: &Path) -> PeerCert {
         let pem = std::fs::read(path).unwrap();
@@ -343,6 +384,12 @@ mod tests {
             "node-ed25519-pubkey-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         )
         .is_ok());
+        // Uppercase hex is rejected: node-derived ids are always lowercase, so
+        // an uppercase cert CN would never bind to the node's identity.
+        assert!(validate_node_id(
+            "node-ed25519-pubkey-0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        .is_err());
     }
 
     #[test]
@@ -359,6 +406,10 @@ mod tests {
         assert_eq!(peer.common_name.as_deref(), Some(identity.node_id.as_str()));
         // S14: clientAuth EKU required.
         assert!(peer.client_auth, "node cert must carry clientAuth EKU");
+        // 08 注册校验③: leaf must be CA:FALSE (basicConstraints critical).
+        assert_leaf_ca_false(der.as_ref());
+        // The node cert chains to the CA that issued it.
+        assert_leaf_chains_to_ca(ca.cert.der().as_ref(), der.as_ref());
         // B1 ①: fingerprint is re-derived from the DER and is well-formed.
         let fp = cert_fingerprint_sha256(der.as_ref());
         assert!(fp.starts_with("sha256:"));
@@ -372,8 +423,27 @@ mod tests {
     fn server_cert_has_server_auth_and_sans() {
         let ca = generate_ca().expect("ca");
         let server = issue_server(&ca).expect("issue server");
-        let peer = PeerCert::from_der(server.cert.der().as_ref()).expect("parse server cert");
+        let der = server.cert.der();
+        let peer = PeerCert::from_der(der.as_ref()).expect("parse server cert");
         assert!(!peer.client_auth, "server cert must not claim clientAuth");
+        // 08 注册校验③: server leaf must also be CA:FALSE (shared issue_leaf).
+        assert_leaf_ca_false(der.as_ref());
+        assert_leaf_chains_to_ca(ca.cert.der().as_ref(), der.as_ref());
+    }
+
+    #[test]
+    fn ca_cert_is_ca_true_and_not_a_leaf() {
+        let ca = generate_ca().expect("ca");
+        let (_, cert) = parse_x509_certificate(ca.cert.der().as_ref()).expect("parse ca");
+        for ext in cert.extensions() {
+            if let x509_parser::extensions::ParsedExtension::BasicConstraints(bc) =
+                ext.parsed_extension()
+            {
+                assert!(bc.ca, "CA cert must declare CA:TRUE");
+                return;
+            }
+        }
+        panic!("CA cert is missing basicConstraints");
     }
 
     #[test]
@@ -406,6 +476,15 @@ mod tests {
         // The new node cert parses and binds its (fresh) node_id.
         let peer = parse_cert_file(&second.node_cert_path);
         assert_eq!(peer.common_name.as_deref(), Some(second.node_id.as_str()));
+
+        // S3: the second-run node cert is signed by the reused CA, so its
+        // signature verifies against the unchanged CA public key — real chain
+        // validation, not just byte-identity of the CA file.
+        let ca_ders = read_certs(&ca_cert_after).expect("parse reused ca pem");
+        let node_pem = std::fs::read(&second.node_cert_path).unwrap();
+        let node_ders = read_certs(&node_pem).expect("parse node pem");
+        assert_leaf_chains_to_ca(&ca_ders[0], &node_ders[0]);
+        assert_leaf_ca_false(&node_ders[0]);
 
         std::fs::remove_dir_all(&dir).ok();
     }
