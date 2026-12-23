@@ -42,6 +42,7 @@ struct NodeRow {
 async fn spawn_channel(
     certs: &common::TestCerts,
     db: Arc<PgPool>,
+    registry: NodeRegistry,
 ) -> (std::net::SocketAddr, broadcast::Sender<()>) {
     tls::install_default_provider();
     let tls_config = tls::build_server_config(
@@ -55,14 +56,7 @@ async fn spawn_channel(
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
     tokio::spawn(async move {
-        let _ = node_channel::run(
-            listener,
-            tls_config,
-            NodeRegistry::new(),
-            Some(db),
-            shutdown_rx,
-        )
-        .await;
+        let _ = node_channel::run(listener, tls_config, registry, Some(db), shutdown_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, shutdown_tx)
@@ -107,7 +101,7 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     let pool = db.pool.clone();
 
     let certs = make_certs();
-    let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone(), NodeRegistry::new()).await;
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),
@@ -116,8 +110,19 @@ async fn registration_persists_cert_binding_to_nodes_table() {
     )
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg.clone()).await;
-    write_message(&mut stream, &register_message(&certs)).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), read_message(&mut stream)).await;
+    let register = register_message(&certs);
+    let register_message_id = register.message_id.clone();
+    write_message(&mut stream, &register).await;
+    let ack = tokio::time::timeout(Duration::from_secs(2), read_message(&mut stream))
+        .await
+        .expect("successful registration must receive NODE_ACK");
+    match ack.body {
+        MessageBody::NodeAck(ack) => {
+            assert!(ack.accepted);
+            assert_eq!(ack.message_id, register_message_id);
+        }
+        other => panic!("expected NODE_ACK, got {other:?}"),
+    }
 
     let row = wait_for_row(&pool, &certs.identity.node_id).await;
 
@@ -179,7 +184,7 @@ async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
     let pool = db.pool.clone();
 
     let certs = make_certs(); // identity A + its CA
-    let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone(), NodeRegistry::new()).await;
 
     // Identity B with a client cert issued from the *same* CA (so the server
     // trusts it) and CN bound to B's node_id.
@@ -247,6 +252,85 @@ async fn spoofed_heartbeat_for_other_node_does_not_mutate_its_row() {
     db.teardown().await;
 }
 
+#[tokio::test]
+async fn registration_rejected_when_persistence_fails() {
+    let Some(base_url) = common::test_database_url() else {
+        eprintln!("XMATR_TEST_DATABASE_URL not set; skipping persistence-failure DB test");
+        return;
+    };
+    let db = TestDb::new(&base_url).await;
+    let pool = db.pool.clone();
+    sqlx::query(
+        r#"CREATE FUNCTION reject_node_registration() RETURNS trigger
+           LANGUAGE plpgsql AS $$
+           BEGIN
+               RAISE EXCEPTION 'injected node persistence failure';
+           END;
+           $$"#,
+    )
+    .execute(&*pool)
+    .await
+    .expect("create rejection function");
+    sqlx::query(
+        "CREATE TRIGGER reject_node_registration BEFORE INSERT OR UPDATE ON nodes \
+         FOR EACH ROW EXECUTE FUNCTION reject_node_registration()",
+    )
+    .execute(&*pool)
+    .await
+    .expect("create rejection trigger");
+
+    let certs = make_certs();
+    let registry = NodeRegistry::new();
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone(), registry.clone()).await;
+    let client_cfg = tls::build_client_config(
+        certs.ca_pem.as_bytes(),
+        certs.client_cert_pem.as_bytes(),
+        certs.client_key_pem.as_bytes(),
+    )
+    .unwrap();
+    let mut stream = connect_mtls(addr, client_cfg).await;
+    write_message(&mut stream, &register_message(&certs)).await;
+
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 128];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+    match read {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        other => panic!("persistence failure must close registration without ACK: {other:?}"),
+    }
+    assert!(
+        registry.list().await.is_empty(),
+        "failed registration must not remain in memory"
+    );
+    assert!(fetch_row(&pool, &certs.identity.node_id).await.is_none());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn test_db_drop_cleans_schema_when_test_panics() {
+    let Some(base_url) = common::test_database_url() else {
+        eprintln!("XMATR_TEST_DATABASE_URL not set; skipping TestDb panic-cleanup test");
+        return;
+    };
+    let observer = PgPool::connect(&base_url).await.expect("connect observer");
+    let db = TestDb::new(&base_url).await;
+    let schema = db.schema_name().to_string();
+    let task = tokio::spawn(async move {
+        let _db = db;
+        panic!("intentional panic to exercise TestDb Drop");
+    });
+    assert!(task.await.is_err(), "test task must panic");
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+            .bind(&schema)
+            .fetch_one(&observer)
+            .await
+            .expect("check dropped schema");
+    assert!(!exists, "panic must still drop schema {schema}");
+    observer.close().await;
+}
+
 /// B3: a node whose `nodes.revoked_at` was set by an operator must be rejected on
 /// re-registration (valid cert notwithstanding), and the rejection must not reset
 /// `revoked_at` or flip the node back online. Real-DB only (skipped without
@@ -261,7 +345,7 @@ async fn revoked_node_is_rejected_on_reregistration() {
     let pool = db.pool.clone();
 
     let certs = make_certs();
-    let (addr, _shutdown) = spawn_channel(&certs, pool.clone()).await;
+    let (addr, _shutdown) = spawn_channel(&certs, pool.clone(), NodeRegistry::new()).await;
 
     let client_cfg = tls::build_client_config(
         certs.ca_pem.as_bytes(),

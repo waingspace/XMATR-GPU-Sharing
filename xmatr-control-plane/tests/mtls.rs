@@ -254,7 +254,17 @@ async fn assigned_lease_is_delivered_over_mtls_channel() {
     )
     .unwrap();
     let mut stream = connect_mtls(addr, client_cfg).await;
-    write_message(&mut stream, &register_message(&certs)).await;
+    let register = register_message(&certs);
+    let register_message_id = register.message_id.clone();
+    write_message(&mut stream, &register).await;
+    let ack = read_message(&mut stream).await;
+    match ack.body {
+        MessageBody::NodeAck(ack) => {
+            assert!(ack.accepted);
+            assert_eq!(ack.message_id, register_message_id);
+        }
+        other => panic!("expected NODE_ACK, got {other:?}"),
+    }
     // Wait until the node is registered and online before injecting the lease.
     wait_until(Duration::from_secs(3), || {
         let registry = registry.clone();
