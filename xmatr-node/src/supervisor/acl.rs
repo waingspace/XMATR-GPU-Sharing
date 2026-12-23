@@ -3,8 +3,8 @@
 //!
 //! These functions only compose the SDDL *string* from resolved SIDs, so the
 //! security-critical composition — which trustees get which rights, whether
-//! inheritance is broken, that `xmatr-worker` is excluded from the task temp
-//! dir — can be unit-tested on any host. The Win32 application of the
+//! inheritance is broken, and how normal and restricting SIDs combine — can be
+//! unit-tested on any host. The Win32 application of the
 //! descriptor to a real object lives behind `#[cfg(windows)]` below and is
 //! exercised only on Windows.
 //!
@@ -30,14 +30,16 @@ fn validate_sid(sid: &str) -> Result<()> {
     Ok(())
 }
 
-/// SDDL for a per-task temp directory (W-03): only the task SID and SYSTEM get
-/// generic access; inheritance is BROKEN (`D:P`) so no `xmatr-worker` ACE and
-/// no inherited ACE reaches the task. The Runtime token carries the task SID as
-/// a restricted SID; `xmatr-worker` is intentionally absent so the node service
-/// account cannot read another task's scratch.
-pub fn temp_dir_sddl(task_sid: &str) -> Result<String> {
+/// SDDL for a per-task temp directory (W-03): the trusted worker, own task SID
+/// and SYSTEM get generic access. Restricted-token access checks require both
+/// the normal worker SID and the restricting task SID to pass. Another task
+/// passes the worker check but fails the restricting-SID check.
+pub fn temp_dir_sddl(task_sid: &str, worker_sid: &str) -> Result<String> {
     validate_sid(task_sid)?;
-    Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{task_sid})"))
+    validate_sid(worker_sid)?;
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})(A;;GA;;;{task_sid})"
+    ))
 }
 
 /// SDDL for the node secrets directory (W-04): only SYSTEM (full) and the
@@ -50,19 +52,22 @@ pub fn secrets_dir_sddl(worker_sid: &str) -> Result<String> {
 }
 
 /// SDDL for the node-service control named pipe (xmatr-node ↔ Supervisor):
-/// only SYSTEM and `xmatr-worker`. A task Runtime (task SID only) cannot open
-/// it, so the task cannot drive the Supervisor control channel.
+/// only SYSTEM and `xmatr-worker`. A task Runtime passes the normal worker
+/// check, but its restricting task SID is absent, so the second check denies it.
 pub fn control_pipe_sddl(worker_sid: &str) -> Result<String> {
     validate_sid(worker_sid)?;
     Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})"))
 }
 
-/// SDDL for a per-task Supervisor ↔ Runtime named pipe: only the task SID and
-/// SYSTEM. The task's own Runtime can connect; another task's SID is absent, so
-/// task B cannot open task A's pipe (W-04: "Runtime 不能连接其他任务管道").
-pub fn task_pipe_sddl(task_sid: &str) -> Result<String> {
+/// SDDL for a per-task Supervisor ↔ Runtime named pipe: the trusted worker
+/// (including the pipe creator), own task SID and SYSTEM. The own task passes
+/// both normal and restricting-SID checks; another task fails the latter.
+pub fn task_pipe_sddl(task_sid: &str, worker_sid: &str) -> Result<String> {
     validate_sid(task_sid)?;
-    Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;{task_sid})"))
+    validate_sid(worker_sid)?;
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})(A;;GA;;;{task_sid})"
+    ))
 }
 
 #[cfg(windows)]
@@ -176,15 +181,13 @@ mod tests {
     const WORKER_SID: &str = "S-1-5-21-100-200-300-1000";
 
     #[test]
-    fn temp_dir_grants_only_task_and_system_no_worker() {
-        let sddl = temp_dir_sddl(TASK_SID).unwrap();
-        assert!(sddl.contains("D:P"), "inheritance must be broken");
-        assert!(sddl.contains(TASK_SID));
-        assert!(sddl.contains(";;;SY)"));
-        assert!(
-            !sddl.contains(WORKER_SID),
-            "xmatr-worker must NOT be in the task temp dir ACL"
+    fn temp_dir_grants_worker_own_task_and_system() {
+        let sddl = temp_dir_sddl(TASK_SID, WORKER_SID).unwrap();
+        assert_eq!(
+            sddl,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{WORKER_SID})(A;;GA;;;{TASK_SID})")
         );
+        assert!(!sddl.contains("S-1-5-21-100-200-300-1002"));
     }
 
     #[test]
@@ -198,12 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn task_pipe_grants_only_own_task_and_system() {
+    fn task_pipe_grants_creator_own_task_and_system() {
         let sid_a = "S-1-5-21-1-2-3-111";
-        let pipe_a = task_pipe_sddl(sid_a).unwrap();
-        assert_eq!(pipe_a, format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid_a})"));
+        let pipe_a = task_pipe_sddl(sid_a, WORKER_SID).unwrap();
+        assert_eq!(
+            pipe_a,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{WORKER_SID})(A;;GA;;;{sid_a})")
+        );
         assert!(!pipe_a.contains("S-1-5-21-1-2-3-222"));
-        assert!(!pipe_a.contains(WORKER_SID));
     }
 
     #[test]
@@ -216,9 +221,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_malformed_sids() {
-        assert!(temp_dir_sddl("").is_err());
-        assert!(temp_dir_sddl("   ").is_err());
-        assert!(temp_dir_sddl("not-a-sid").is_err());
+        assert!(temp_dir_sddl("", WORKER_SID).is_err());
+        assert!(temp_dir_sddl("   ", WORKER_SID).is_err());
+        assert!(temp_dir_sddl("not-a-sid", WORKER_SID).is_err());
+        assert!(temp_dir_sddl(TASK_SID, "not-a-sid").is_err());
         assert!(secrets_dir_sddl("Administrators").is_err());
     }
 }

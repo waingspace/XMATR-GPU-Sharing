@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 
 /// Deterministic, stable SID string for a task. Used both as the SDDL trustee
 /// on the task temp dir / named pipe and as the sole *restricting* SID in the
-/// Runtime token, so ACLs granting this SID are the only ones that apply.
+/// Runtime token, so the second access check can pass only through this SID.
 ///
 /// Format `S-1-5-21-<a>-<b>-<c>`; the three subauthorities come from a
 /// versioned FNV-1a of the task id so the value is stable across runs and Rust
@@ -39,14 +39,16 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, GetTokenInformation, OpenProcessToken, SetTokenInformation,
-        TokenGroups, TokenIntegrityLevel, TokenUser, CREATE_RESTRICTED_TOKEN_FLAGS,
-        DISABLE_MAX_PRIVILEGE, SE_GROUP_USE_FOR_DENY_ONLY, SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK,
-        TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-        TOKEN_USER,
+        CopySid, CreateRestrictedToken, GetLengthSid, GetTokenInformation, OpenProcessToken,
+        SetTokenInformation, TokenGroups, TokenIntegrityLevel, TokenUser,
+        CREATE_RESTRICTED_TOKEN_FLAGS, DISABLE_MAX_PRIVILEGE, SE_GROUP_USE_FOR_DENY_ONLY,
+        SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_GROUPS,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -70,6 +72,38 @@ mod windows {
         }
     }
 
+    pub fn current_user_sid_string() -> Result<String> {
+        let mut proc_token: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token) };
+        if ok == 0 {
+            return Err(Error::Policy(format!(
+                "OpenProcessToken for worker SID failed: error {}",
+                unsafe { GetLastError() }
+            )));
+        }
+        let user = query_token_user(proc_token);
+        unsafe { CloseHandle(proc_token) };
+        let user = user?;
+
+        let mut text: *mut u16 = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(user.as_ptr(), &mut text) };
+        if ok == 0 || text.is_null() {
+            return Err(Error::Policy(format!(
+                "ConvertSidToStringSidW failed: error {}",
+                unsafe { GetLastError() }
+            )));
+        }
+        let value = unsafe {
+            let mut len = 0usize;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16(std::slice::from_raw_parts(text, len))
+        };
+        unsafe { windows_sys::Win32::Foundation::LocalFree(text as HLOCAL) };
+        value.map_err(|error| Error::Policy(format!("worker SID is not UTF-16: {error}")))
+    }
+
     /// RAII handle to the per-task restricted primary token.
     pub struct RestrictedToken {
         handle: HANDLE,
@@ -77,9 +111,9 @@ mod windows {
 
     impl RestrictedToken {
         /// Build a restricted token from the current process (the `xmatr-worker`
-        /// service account): disable every privilege (DISABLE_MAX_PRIVILEGE),
-        /// mark the user SID and every group SID deny-only, and restrict access
-        /// to `task_sid` only. Set integrity to Medium.
+        /// service account): disable every privilege and mark every group SID
+        /// deny-only. The user SID remains enabled for the normal access check;
+        /// only `task_sid` participates in the restricting-SID check.
         pub fn build(task_sid: &str) -> Result<Self> {
             let mut proc_token: HANDLE = ptr::null_mut();
             let access: TOKEN_ACCESS_MASK = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
@@ -91,41 +125,49 @@ mod windows {
                 )));
             }
 
-            // Collect every group + the user SID to disable (deny-only). This
-            // removes `xmatr-worker` and all of its groups from granting access.
-            let mut disable = collect_token_sids(proc_token)?;
+            let created = (|| -> Result<HANDLE> {
+                // Keep the owned SID buffers alive until CreateRestrictedToken returns.
+                let groups = query_token_groups(proc_token)?;
+                let mut disable: Vec<SID_AND_ATTRIBUTES> = groups
+                    .iter()
+                    .map(|group| SID_AND_ATTRIBUTES {
+                        Sid: group.as_ptr(),
+                        Attributes: SE_GROUP_USE_FOR_DENY_ONLY_ATTR,
+                    })
+                    .collect();
 
-            // The single restricting SID: the task SID.
-            let task_sid_guard = sid_from_string(task_sid)?;
-            let restrict = [SID_AND_ATTRIBUTES {
-                Sid: task_sid_guard.0,
-                Attributes: 0,
-            }];
+                // The single restricting SID: the task SID.
+                let task_sid_guard = sid_from_string(task_sid)?;
+                let restrict = [SID_AND_ATTRIBUTES {
+                    Sid: task_sid_guard.0,
+                    Attributes: 0,
+                }];
 
-            let mut new_token: HANDLE = ptr::null_mut();
-            let flags: CREATE_RESTRICTED_TOKEN_FLAGS = DISABLE_MAX_PRIVILEGE;
-            let ok = unsafe {
-                CreateRestrictedToken(
-                    proc_token,
-                    flags,
-                    disable.len() as u32,
-                    disable.as_mut_ptr(),
-                    0,
-                    ptr::null(),
-                    restrict.len() as u32,
-                    restrict.as_ptr(),
-                    &mut new_token,
-                )
-            };
+                let mut new_token: HANDLE = ptr::null_mut();
+                let flags: CREATE_RESTRICTED_TOKEN_FLAGS = DISABLE_MAX_PRIVILEGE;
+                let ok = unsafe {
+                    CreateRestrictedToken(
+                        proc_token,
+                        flags,
+                        disable.len() as u32,
+                        disable.as_mut_ptr(),
+                        0,
+                        ptr::null(),
+                        restrict.len() as u32,
+                        restrict.as_ptr(),
+                        &mut new_token,
+                    )
+                };
+                if ok == 0 || new_token.is_null() {
+                    return Err(Error::Policy(format!(
+                        "CreateRestrictedToken failed: error {}",
+                        unsafe { GetLastError() }
+                    )));
+                }
+                Ok(new_token)
+            })();
             unsafe { CloseHandle(proc_token) };
-            if ok == 0 || new_token.is_null() {
-                return Err(Error::Policy(format!(
-                    "CreateRestrictedToken failed: error {}",
-                    unsafe { GetLastError() }
-                )));
-            }
-
-            let token = RestrictedToken { handle: new_token };
+            let token = RestrictedToken { handle: created? };
             token.set_medium_integrity()?;
             Ok(token)
         }
@@ -179,35 +221,39 @@ mod windows {
         Ok(SidGuard(sid))
     }
 
-    /// Enumerate the token's user SID and all group SIDs, returning
-    /// `SID_AND_ATTRIBUTES` entries with `SE_GROUP_USE_FOR_DENY_ONLY` set so
-    /// `CreateRestrictedToken` strips their granting power.
-    fn collect_token_sids(token: HANDLE) -> Result<Vec<SID_AND_ATTRIBUTES>> {
-        let mut out: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-        // User SID.
-        if let Some(user) = query_token_user(token)? {
-            out.push(SID_AND_ATTRIBUTES {
-                Sid: user,
-                Attributes: SE_GROUP_USE_FOR_DENY_ONLY_ATTR,
-            });
+    struct TokenSid(Vec<u8>);
+
+    impl TokenSid {
+        fn as_ptr(&self) -> windows_sys::Win32::Foundation::PSID {
+            self.0.as_ptr() as windows_sys::Win32::Foundation::PSID
         }
-        // All group SIDs.
-        if let Some(groups) = query_token_groups(token)? {
-            for g in groups.iter() {
-                out.push(SID_AND_ATTRIBUTES {
-                    Sid: g.Sid,
-                    Attributes: SE_GROUP_USE_FOR_DENY_ONLY_ATTR,
-                });
-            }
-        }
-        Ok(out)
     }
 
-    fn query_token_user(token: HANDLE) -> Result<Option<windows_sys::Win32::Foundation::PSID>> {
+    unsafe fn clone_sid(sid: windows_sys::Win32::Foundation::PSID) -> Result<TokenSid> {
+        let len = GetLengthSid(sid) as usize;
+        if len == 0 {
+            return Err(Error::Policy("GetLengthSid returned zero".into()));
+        }
+        let mut owned = vec![0u8; len];
+        let ok = CopySid(
+            len as u32,
+            owned.as_mut_ptr() as windows_sys::Win32::Foundation::PSID,
+            sid,
+        );
+        if ok == 0 {
+            return Err(Error::Policy(format!(
+                "CopySid failed: error {}",
+                GetLastError()
+            )));
+        }
+        Ok(TokenSid(owned))
+    }
+
+    fn query_token_user(token: HANDLE) -> Result<TokenSid> {
         let mut needed = 0u32;
         unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
         if needed == 0 {
-            return Ok(None);
+            return Err(Error::Policy("process token has no user SID".into()));
         }
         let mut buf = vec![0u8; needed as usize];
         let ok = unsafe {
@@ -225,15 +271,15 @@ mod windows {
                 unsafe { GetLastError() }
             )));
         }
-        let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-        Ok(Some(tu.User.Sid))
+        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        unsafe { clone_sid(user.User.Sid) }
     }
 
-    fn query_token_groups(token: HANDLE) -> Result<Option<Vec<SID_AND_ATTRIBUTES>>> {
+    fn query_token_groups(token: HANDLE) -> Result<Vec<TokenSid>> {
         let mut needed = 0u32;
         unsafe { GetTokenInformation(token, TokenGroups, ptr::null_mut(), 0, &mut needed) };
         if needed == 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let mut buf = vec![0u8; needed as usize];
         let ok = unsafe {
@@ -251,10 +297,14 @@ mod windows {
                 unsafe { GetLastError() }
             )));
         }
-        let tg = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
-        let slice =
-            unsafe { std::slice::from_raw_parts(tg.Groups.as_ptr(), tg.GroupCount as usize) };
-        Ok(Some(slice.to_vec()))
+        let groups = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
+        let entries = unsafe {
+            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
+        };
+        entries
+            .iter()
+            .map(|entry| unsafe { clone_sid(entry.Sid) })
+            .collect()
     }
 
     // Mandatory label struct used for integrity-level assignment. Windows API
@@ -269,7 +319,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::RestrictedToken;
+pub use windows::{current_user_sid_string, RestrictedToken};
 
 #[cfg(test)]
 mod tests {

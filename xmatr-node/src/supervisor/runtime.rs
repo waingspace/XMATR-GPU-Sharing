@@ -23,7 +23,7 @@ use super::policy::{validate_task_id, NetworkPolicy, TaskLimits};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use super::token::task_sid_string;
 #[cfg(windows)]
-use super::token::RestrictedToken;
+use super::token::{current_user_sid_string, RestrictedToken};
 #[cfg(windows)]
 use super::watchdog::{Watchdog, WatchdogConfig};
 use super::wfp::build_task_filters;
@@ -72,7 +72,7 @@ struct TaskProcessInner {
     process_handle: windows_sys::Win32::Foundation::HANDLE,
     thread_handle: windows_sys::Win32::Foundation::HANDLE,
     pid: u32,
-    job: JobObject,
+    job: Option<JobObject>,
     #[allow(dead_code)]
     token: RestrictedToken,
     #[allow(dead_code)]
@@ -138,20 +138,26 @@ impl TaskProcess {
 impl Drop for TaskProcess {
     fn drop(&mut self) {
         // Stop the watchdog FIRST: its polling thread holds the job handle and
-        // may call TerminateJobObject; the job/process handles drop in field
-        // declaration order after this body, so joining the thread up front
-        // eliminates any use-after-close window. stop() is idempotent.
+        // may call TerminateJobObject. stop() is idempotent.
         self.inner.watchdog.stop();
-        // Remove WFP filters, close the pipe, kill the job (kill-on-close ends
-        // the process tree), then delete the temp dir. Order matters: filters
-        // out first, then the process tree, then scratch.
         self.inner.engine.remove_filters(&self.inner.filter_keys);
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.inner.pipe_handle);
+        }
+        // Closing the last job handle kills the whole tree. Do it before
+        // removing scratch because a surviving child keeps its cwd there.
+        drop(self.inner.job.take());
+        unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.inner.process_handle);
             windows_sys::Win32::Foundation::CloseHandle(self.inner.thread_handle);
         }
-        let _ = std::fs::remove_dir_all(&self.inner.temp_dir);
+        if let Err(error) = std::fs::remove_dir_all(&self.inner.temp_dir) {
+            tracing::warn!(
+                path = %self.inner.temp_dir.display(),
+                %error,
+                "failed to remove task temp dir"
+            );
+        }
     }
 }
 
@@ -189,18 +195,20 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     };
 
     let task_sid = task_sid_string(&cfg.task_id);
+    let worker_sid = current_user_sid_string()?;
     let limits_cfg = JobConfig::from_limits(&cfg.limits)?;
 
-    // 1. Temp dir + ACL (only task SID + SYSTEM, no xmatr-worker). W-03.
+    // 1. Temp dir + ACL (trusted worker + own task SID + SYSTEM). W-03.
     let temp_dir = cfg.working_dir.join(&cfg.task_id);
     std::fs::create_dir_all(&temp_dir)?;
-    apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid)?)?;
+    apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid, &worker_sid)?)?;
 
     // 2. Job Object (process/memory/CPU/duration limits + kill-on-close). W-06/W-07.
     let job = JobObject::create(&limits_cfg)?;
 
-    // 3. Restricted token: privileges disabled, xmatr-worker groups deny-only,
-    //    access restricted to the task SID, Medium integrity. W-01/W-02.
+    // 3. Restricted token: privileges and group grants disabled; the worker
+    //    user stays enabled for the normal check, with only the task SID in the
+    //    restricting list for cross-task isolation. W-01/W-02.
     let token = RestrictedToken::build(&task_sid)?;
 
     // 4. WFP: default-deny outbound with explicit IP:port permits. W-05.
@@ -208,9 +216,10 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     let filters = build_task_filters(&cfg.network)?;
     let filter_keys = engine.apply_task_filters(&cfg.task_id, &task_sid, &filters)?;
 
-    // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = task SID + SYSTEM. W-04.
+    // 5. Per-task named pipe (Supervisor ↔ Runtime), ACL = trusted worker +
+    //    own task SID + SYSTEM. W-04.
     let pipe_name = format!(r"\\.\pipe\xmatr-task-{}", cfg.task_id);
-    let pipe_handle = create_task_pipe(&pipe_name, &task_sid)?;
+    let pipe_handle = create_task_pipe(&pipe_name, &task_sid, &worker_sid)?;
 
     // 6. Sanitized environment plus the own-task pipe endpoint. W-04.
     let env_block = build_env_block(&cfg.env, &pipe_name);
@@ -274,7 +283,7 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
             process_handle: pi.hProcess,
             thread_handle: pi.hThread,
             pid: pi.dwProcessId,
-            job,
+            job: Some(job),
             token,
             engine,
             filter_keys,
@@ -286,9 +295,9 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
 }
 
 #[cfg(windows)]
-fn create_task_pipe(name: &str, task_sid: &str) -> Result<HANDLE> {
+fn create_task_pipe(name: &str, task_sid: &str, worker_sid: &str) -> Result<HANDLE> {
     let wide = to_wide(name);
-    let sd = sddl_to_security_descriptor(&task_pipe_sddl(task_sid)?)?;
+    let sd = sddl_to_security_descriptor(&task_pipe_sddl(task_sid, worker_sid)?)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.as_ptr(),

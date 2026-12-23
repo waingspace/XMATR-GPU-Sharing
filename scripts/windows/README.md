@@ -12,8 +12,9 @@ lives behind `#[cfg(windows)]`:
 - Watchdog disk/VRAM/duration enforcement (`watchdog.rs`)
 - Process launch + cleanup (`runtime.rs`)
 
-**None of that Windows-specific code is compiled or executed on the macOS dev box
-or on Linux CI.** The table below states exactly what was verified locally and
+**None of that Windows-specific code is executed on the macOS dev box or on
+Linux CI.** A Windows-target cross-compile checks compilation only, never
+runtime behavior. The table below states exactly what was verified locally and
 what must be run on the Windows A2000 node. Items not run locally are **not**
 reported as passed.
 
@@ -52,16 +53,28 @@ S3 / S5 / S7 were tracked separately after PR #8.
 
 - `CreateNamedPipeW` receives the task security descriptor in
   `SECURITY_ATTRIBUTES`; there is no default-ACL window before a second API call.
-- The per-task Runtime pipe grants only its own task SID and SYSTEM, and its name
-  is injected as `XMATR_TASK_PIPE` after inherited-environment sanitization. The
-  separate node-service control pipe remains worker SID + SYSTEM.
-- W-02 checks `schtasks`, `runas`, and a UAC `RunAs` request. If Windows displays
-  an interactive UAC prompt, cancel it; approving it fails the assertion.
+  The protected DACL grants the trusted worker (including the creator), the own
+  task SID, and SYSTEM. The token keeps the worker user SID enabled for the
+  normal access check and uses only the task SID as a restricting SID, so the
+  own task passes both checks while another task fails the restricting check.
+- The per-task pipe name is injected as `XMATR_TASK_PIPE` after inherited-
+  environment sanitization. The separate node-service control pipe remains
+  worker SID + SYSTEM. The current pipe implementation proves ACL connectivity
+  only; Supervisor `ConnectNamedPipe` and request/response framing are not yet
+  implemented.
+- W-02 checks `schtasks`, `runas`, and a UAC `RunAs` request, unwrapping nested
+  `Win32Exception` values. If Windows displays an interactive UAC prompt, cancel
+  it; approving it fails the assertion.
+- W-04c requires task A to read/write its own temp directory and connect to its
+  own pipe, then requires task B's cross-task pipe connection to be denied.
 - W-05 runs concurrent allow/deny tasks with live 8091/9000 listeners and host
-  controls, covering cross-task allowlist isolation, direct MinIO access, and
-  machine-wide filter interference.
-- W-10 launches a real child process, captures its PID, and requires the Job to
-  reap it in addition to checking pipes and temporary directories.
+  controls. Acceptance of A's 8091 connection by the host listener is the ready
+  signal; the harness does not probe ACL-protected task directories for readiness.
+- W-10 launches a real child with a unique script marker, discovers its PID via
+  `Win32_Process`, and requires the Job to reap it in addition to checking pipes
+  and temporary directories.
+- `TaskProcess::Drop` closes the Job (killing the process tree) before deleting
+  the temp directory, and logs directory-removal failures.
 - Default `xmatr-worker` SID resolution now emits a warning on failure; an
   explicitly supplied unresolved `-WorkerAccount` remains fatal.
 
@@ -78,18 +91,20 @@ S3 / S5 / S7 were tracked separately after PR #8.
 | Unit suite — runtime | `TaskLaunch::validate` (incl. task_id), command-line quoting, own-task pipe environment injection | ✅ `cargo test` — 3 tests pass | — |
 | `cargo fmt --check` | formatting | ✅ RC=0 | — |
 | `cargo clippy -D warnings` | non-Windows build warnings | ✅ RC=0 | run `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` on/for Windows |
-| `cargo check` Windows target | `#[cfg(windows)]` actually compiles (incl. ALE layer / self-relative SD / persistent session / pipe creation SD) | ❌ RC=101 (`ring`/`aws-lc-sys` require unavailable `x86_64-w64-mingw32-gcc`; project code not reached) | ✅ required |
+| `cargo check` Windows target | `#[cfg(windows)]` actually compiles (incl. ALE layer / self-relative SD / persistent session / pipe creation SD) | ❌ not reached: the container cannot download MinGW (`apt` RC=100); no Windows-target compilation result is claimed | ✅ required |
+| PowerShell parser | syntax-only parse of `verify_w01_w10.ps1`, not execution | ⚠️ not completed: the cached ARM PowerShell runtime aborts under QEMU (RC=139); a W-07 here-string syntax error found on the first parse was corrected, but the corrected full script still needs a parser run | ✅ required |
 | W-01 low-priv token | no Administrators SID, Medium integrity | ❌ not run | ✅ harness (auto) |
 | W-02 no elevation | schtasks + runas + UAC RunAs denied | ❌ not run | ✅ harness (auto; cancel any interactive UAC prompt) |
 | W-03 dir boundary | A alive; B denied with target present (exit 0); not-found (exit 2) is FAIL | ❌ not run | ✅ harness (auto) |
 | W-04 secrets invisible | secrets dir ACL = worker SID + SYSTEM; task SID denied | ❌ not run | ✅ harness (auto, secrets part) |
+| W-04 own/cross-task pipe | A reads/writes its own temp dir and connects to its own pipe; B is denied A's pipe; no request/response framing asserted | ❌ not run | ✅ harness (auto, W-04c) |
 | W-04 no WFP handle | task process cannot open BFE/WFP engine | ❌ not run | ⚠️ manual (handle inspector) |
 | W-05 outbound block | concurrent task allowlist isolation; direct 9000 denied; host controls unaffected; live 8091/9000 listeners | ❌ not run | ✅ harness (auto) |
 | W-06 process/memory | Job active-process + committed-memory caps | ❌ not run | ✅ harness (auto) |
 | W-07 duration | watchdog wall-clock kill with exit 103 (independent of CPU-time limit) | ❌ not run | ✅ harness (auto) |
 | W-08 disk limit | watchdog terminates job (exit 101) over temp-dir size | ❌ not run | ✅ harness (auto) |
 | W-09 GPU soft limit | watchdog terminates job (exit 102) over VRAM | ❌ not run | ⚠️ manual (needs CUDA workload) |
-| W-10 cleanup | real child PID reaped; no leftover pipes/temp dirs | ❌ not run | ✅ harness (auto) |
+| W-10 cleanup | unique-marked child PID discovered via CIM and reaped; Job closed before temp-dir deletion; no leftover pipes/temp dirs | ❌ not run | ✅ harness (auto) |
 
 ## Running on the A2000 node
 
