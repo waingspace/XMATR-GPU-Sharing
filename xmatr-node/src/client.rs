@@ -24,9 +24,8 @@ pub struct NodeClient {
 }
 
 impl NodeClient {
-    /// Connect to the control plane's mTLS node channel and send a signed
-    /// `NODE_REGISTER`. Returns once registration is accepted (the server
-    /// validates the cert/fingerprint/serial/signature binding on connect).
+    /// Connect to the control plane's mTLS node channel, send a signed
+    /// `NODE_REGISTER`, and wait for its matching accepted `NODE_ACK`.
     pub async fn connect(
         addr: &str,
         ca_cert_pem: &[u8],
@@ -75,6 +74,8 @@ impl NodeClient {
         );
         write_message(&mut stream, &msg).await?;
         debug!(node_id = %identity.node_id, "NODE_REGISTER sent");
+        await_registration_ack(&mut stream, &msg.message_id).await?;
+        info!(node_id = %identity.node_id, "node registration accepted");
 
         Ok(Self {
             stream,
@@ -97,15 +98,7 @@ impl NodeClient {
     /// Read the next line-delimited message from the channel (e.g. a
     /// `LEASE_ASSIGN`). Returns `Ok(None)` on clean EOF.
     pub async fn read_message(&mut self) -> Result<Option<Message>> {
-        let mut line = String::new();
-        let n = tokio::time::timeout(READ_TIMEOUT, self.stream.read_line(&mut line))
-            .await
-            .map_err(|_| Error::Protocol("node channel read timed out".into()))??;
-        if n == 0 {
-            return Ok(None);
-        }
-        let msg: Message = serde_json::from_str(line.trim())?;
-        Ok(Some(msg))
+        read_message_from(&mut self.stream).await
     }
 
     /// Run the session loop: dispatch received leases and emit heartbeats until
@@ -160,6 +153,43 @@ impl NodeClient {
     }
 }
 
+async fn await_registration_ack<S: AsyncBufReadExt + Unpin>(
+    stream: &mut S,
+    register_message_id: &str,
+) -> Result<()> {
+    let msg = read_message_from(stream).await?.ok_or_else(|| {
+        Error::Protocol("control plane closed the channel before registration ACK".into())
+    })?;
+    msg.check_protocol_version()?;
+    match msg.body {
+        MessageBody::NodeAck(ack) if ack.message_id != register_message_id => {
+            Err(Error::Protocol(format!(
+                "registration ACK message_id mismatch: expected {register_message_id}, got {}",
+                ack.message_id
+            )))
+        }
+        MessageBody::NodeAck(ack) if !ack.accepted => Err(Error::Protocol(
+            "node registration rejected by control plane".into(),
+        )),
+        MessageBody::NodeAck(_) => Ok(()),
+        other => Err(Error::Protocol(format!(
+            "expected NODE_ACK after NODE_REGISTER, got {other:?}"
+        ))),
+    }
+}
+
+async fn read_message_from<S: AsyncBufReadExt + Unpin>(stream: &mut S) -> Result<Option<Message>> {
+    let mut line = String::new();
+    let n = tokio::time::timeout(READ_TIMEOUT, stream.read_line(&mut line))
+        .await
+        .map_err(|_| Error::Protocol("node channel read timed out".into()))??;
+    if n == 0 {
+        return Ok(None);
+    }
+    let msg: Message = serde_json::from_str(line.trim())?;
+    Ok(Some(msg))
+}
+
 async fn write_message<S: AsyncWriteExt + Unpin>(stream: &mut S, msg: &Message) -> Result<()> {
     let mut line = serde_json::to_string(msg)?;
     line.push('\n');
@@ -179,6 +209,10 @@ fn parse_host(addr: &str) -> Result<String> {
         let host = &rest[..end];
         if host.is_empty() {
             return Err(Error::Config(format!("empty host in address: {addr}")));
+        }
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() && (tail.len() == 1 || !tail.starts_with(':')) {
+            return Err(Error::Config(format!("invalid bracketed address: {addr}")));
         }
         return Ok(host.to_string());
     }
@@ -256,6 +290,58 @@ mod tests {
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
     }
 
+    async fn registration_response(response: Option<Message>) -> Result<()> {
+        let (mut server, client) = tokio::io::duplex(4096);
+        if let Some(msg) = response {
+            write_message(&mut server, &msg)
+                .await
+                .expect("write response");
+        }
+        drop(server);
+        let mut client = BufReader::new(client);
+        await_registration_ack(&mut client, "register-1").await
+    }
+
+    fn registration_ack(message_id: &str, accepted: bool) -> Message {
+        Message::new(MessageBody::NodeAck(Box::new(
+            xmatr_protocol::protocol::NodeAck {
+                message_id: message_id.into(),
+                accepted,
+            },
+        )))
+    }
+
+    #[tokio::test]
+    async fn registration_accepts_matching_positive_ack() {
+        registration_response(Some(registration_ack("register-1", true)))
+            .await
+            .expect("registration must succeed");
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_negative_ack() {
+        let err = registration_response(Some(registration_ack("register-1", false)))
+            .await
+            .expect_err("negative ACK must fail registration");
+        assert!(matches!(err, Error::Protocol(msg) if msg.contains("rejected")));
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_eof_without_ack() {
+        let err = registration_response(None)
+            .await
+            .expect_err("EOF before ACK must fail registration");
+        assert!(matches!(err, Error::Protocol(msg) if msg.contains("before registration ACK")));
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_mismatched_ack() {
+        let err = registration_response(Some(registration_ack("another-message", true)))
+            .await
+            .expect_err("ACK for another message must fail registration");
+        assert!(matches!(err, Error::Protocol(msg) if msg.contains("message_id mismatch")));
+    }
+
     #[test]
     fn parse_host_ipv4() {
         assert_eq!(parse_host("127.0.0.1:8091").unwrap(), "127.0.0.1");
@@ -285,5 +371,8 @@ mod tests {
         assert!(parse_host(":8091").is_err());
         assert!(parse_host("[::1").is_err()); // missing closing bracket
         assert!(parse_host("[]:8091").is_err()); // empty bracketed host
+        assert!(parse_host("[::1]junk").is_err());
+        assert!(parse_host("[::1]junk:8091").is_err());
+        assert!(parse_host("[::1]:").is_err());
     }
 }

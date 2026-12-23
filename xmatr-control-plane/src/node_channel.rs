@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::nodes;
-use crate::protocol::{Message, MessageBody, MAX_LINE_BYTES};
+use crate::protocol::{Message, MessageBody, NodeAck, MAX_LINE_BYTES};
 use crate::registry::NodeRegistry;
 use crate::tls::{cert_fingerprint_sha256, PeerCert};
 
@@ -156,6 +156,7 @@ async fn handle_connection(
         warn!(error = %e, "security: registration rejected (protocol version)");
         e
     })?;
+    let registration_message_id = msg.message_id.clone();
     let node_info = match msg.body {
         MessageBody::NodeRegister(reg) => *reg,
         other => {
@@ -256,21 +257,28 @@ async fn handle_connection(
     let cert_not_after = peer.not_after;
     let reg_snapshot = node_info.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    // Queue ACK before registry publication so leases cannot overtake it; the writer starts after persistence.
+    tx.send(Message::new(MessageBody::NodeAck(Box::new(NodeAck {
+        message_id: registration_message_id,
+        accepted: true,
+    }))))
+    .map_err(|_| Error::Protocol("registration ACK channel closed".into()))?;
     // B1: registry rejects a different fingerprint hijacking the same node_id.
     let conn_id = registry.register(node_info, tx).await.map_err(|e| {
         warn!(node_id = %node_id, error = %e, "security: registration rejected");
         e
     })?;
-    info!(node_id = %node_id, "node registered");
 
-    // Persist the registration to the nodes table (cert binding fields +
-    // cert_not_after). Best-effort: a DB outage must not take down the live
-    // mTLS channel; the in-memory registry still tracks the node.
-    if let Some(pool) = &db {
-        if let Err(e) = nodes::upsert_registration(pool, &reg_snapshot, cert_not_after).await {
-            warn!(node_id = %node_id, error = %e, "failed to persist node registration");
-        }
+    if let Err(e) = nodes::upsert_registration(pool, &reg_snapshot, cert_not_after).await {
+        registry.remove_registration(&node_id, conn_id).await;
+        warn!(
+            node_id = %node_id,
+            error = %e,
+            "registration rejected: failed to persist node registration"
+        );
+        return Err(e);
     }
+    info!(node_id = %node_id, "node registered");
 
     let mut writer = w;
     let writer_handle = tokio::spawn(async move {

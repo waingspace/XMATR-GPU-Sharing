@@ -303,11 +303,18 @@ fn url_with_schema(base: &str, schema: &str) -> String {
     format!("{base}{sep}options={encoded}")
 }
 
-/// A throwaway database: a fresh schema with the core migration applied. Call
-/// `teardown` to drop the schema when done.
+async fn drop_schema(base: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(base)
+        .await
+        .map(|_| ())
+}
+
+/// A throwaway schema that is dropped on explicit teardown or RAII drop.
 pub struct TestDb {
     pub pool: Arc<PgPool>,
     base: PgPool,
+    base_url: String,
     schema: String,
 }
 
@@ -329,17 +336,67 @@ impl TestDb {
             .execute(MIGRATION_SQL)
             .await
             .expect("apply core migration");
-        Self { pool, base, schema }
+        Self {
+            pool,
+            base,
+            base_url: base_url.to_string(),
+            schema,
+        }
     }
 
-    pub async fn teardown(self) {
-        sqlx::query(&format!(
-            "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
-            self.schema
-        ))
-        .execute(&self.base)
-        .await
-        .expect("drop test schema");
+    pub fn schema_name(&self) -> &str {
+        &self.schema
+    }
+
+    pub async fn teardown(mut self) {
+        drop_schema(&self.base, &self.schema)
+            .await
+            .expect("drop test schema");
+        self.schema.clear();
         self.base.close().await;
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if self.schema.is_empty() {
+            return;
+        }
+        let schema = std::mem::take(&mut self.schema);
+        let base_url = self.base_url.clone();
+        // Async cleanup cannot be awaited during unwinding, so use a dedicated thread and runtime.
+        let cleanup = std::thread::Builder::new()
+            .name("xmatr-test-db-cleanup".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        eprintln!("failed to build test cleanup runtime: {e}");
+                        return;
+                    }
+                };
+                runtime.block_on(async {
+                    match PgPool::connect(&base_url).await {
+                        Ok(base) => {
+                            if let Err(e) = drop_schema(&base, &schema).await {
+                                eprintln!("failed to drop test schema {schema}: {e}");
+                            }
+                            base.close().await;
+                        }
+                        Err(e) => eprintln!("failed to connect for test schema cleanup: {e}"),
+                    }
+                });
+            });
+        match cleanup {
+            Ok(handle) => {
+                if handle.join().is_err() {
+                    eprintln!("test schema cleanup thread panicked");
+                }
+            }
+            Err(e) => eprintln!("failed to spawn test schema cleanup: {e}"),
+        }
     }
 }

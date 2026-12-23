@@ -80,6 +80,17 @@ impl NodeRegistry {
         Ok(conn_id)
     }
 
+    /// Remove a failed registration only if this connection still owns the entry.
+    pub async fn remove_registration(&self, node_id: &str, conn_id: u64) {
+        let mut guard = self.inner.write().await;
+        if guard
+            .get(node_id)
+            .is_some_and(|entry| entry.conn_id == conn_id)
+        {
+            guard.remove(node_id);
+        }
+    }
+
     /// Mark a node offline, but only when `conn_id` still owns the entry (S8):
     /// a stale connection dropping after a reconnect must not take the new
     /// connection offline.
