@@ -216,7 +216,7 @@ def _verify_templates() -> None:
 
 
 def _submit_task(client: XmatrClient) -> str:
-    resp = client.submit_task("gpu.benchmark.v1", params={"duration_seconds": 1})
+    resp = client.submit_task("gpu.benchmark.v1")
     assert resp.get("status") == "QUEUED", resp
     assert resp.get("task_id"), resp
     print(f"[e2e] submit OK: task_id={resp['task_id']} status={resp['status']}")
@@ -229,7 +229,7 @@ def _execute_template() -> Path:
         env = dict(os.environ)
         env.update(
             {
-                "XMATR_PARAMS": json.dumps({"duration_seconds": 1, "precision": "fp32"}),
+                "XMATR_PARAMS": json.dumps({}),
                 "XMATR_OUTPUT_DIR": str(out),
                 "PYTHONPATH": str(TEMPLATES / "gpu.benchmark.v1"),
             }

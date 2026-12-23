@@ -17,7 +17,7 @@
     "shard_min_size_mb": 10
   },
   "image": {
-    "base_image_digest": "sha256:abcd5678...",
+    "base_image_digest": "sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf",
     "entrypoint": "transform_main.py",
     "runtime": "python",
     "runtime_version": "3.11"
@@ -193,7 +193,7 @@
     ],
     "type": "object"
   },
-  "publisher": "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae",
+  "publisher": "e411db55b3d2de95300c68c93afc56a89b942501a18f09ea14b2ae33b2c4da90",
   "resource_limits": {
     "max_cpu_cores": 4,
     "max_disk_mb": 5120,
@@ -204,7 +204,7 @@
   "result_retention_days": 90,
   "schema_version": "1.0",
   "semver": "1.0.0",
-  "signature": "uC9VTFhi1ECeqZXPQzYsH4iAAX5h3YaTuDoGsYj+/9ilXdP8UqOflenMppUq7i97M80rVdqZqFmazR4JtGwmAQ==",
+  "signature": "8v005RPUlyUahttgri7sz9MyZlF+JF55aZRYL87s9vJm0ylg0vz3C5lzwcLDM3laXe9Ud1Ve/e10Fk7Uh2qiCA==",
   "supported_hardware": {
     "fallback_cpu": true,
     "min_cuda_version": "12.0",

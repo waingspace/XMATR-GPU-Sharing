@@ -14,9 +14,13 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; migrate to time or jiff. Used directly by xmatr-* and transitively via sqlx." },
 ]
 
+# MIT-0 (MIT No Attribution) is an OSI-approved permissive license pulled in
+# transitively by the JSON Schema validator (jsonschema → referencing →
+# fluent-uri → borrow-or-share).
 [licenses]
 allow = [
     "MIT",
+    "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",

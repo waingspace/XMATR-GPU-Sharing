@@ -16,7 +16,7 @@ use crate::manifest::TemplateManifest;
 /// the manifests with `xmatr-template sign`, and set this constant to the new
 /// public key.
 pub const DEV_TEMPLATE_PUBLISHER_KEY: &str =
-    "d313756bda61c511a5d04588629847ee29fb73f1feac804b98fcf45651fc55ae";
+    "e411db55b3d2de95300c68c93afc56a89b942501a18f09ea14b2ae33b2c4da90";
 
 const GPU_BENCHMARK_MANIFEST: &str = include_str!("../../templates/gpu.benchmark.v1/manifest.json");
 const IMAGE_TRANSFORM_MANIFEST: &str =

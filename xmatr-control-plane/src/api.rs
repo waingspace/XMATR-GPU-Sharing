@@ -59,8 +59,14 @@ async fn list_nodes(State(s): State<AppState>) -> impl IntoResponse {
 struct SubmitTaskReq {
     #[serde(default)]
     template_id: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_params")]
     params: serde_json::Value,
+    #[serde(default)]
+    inputs: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_params() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
 }
 
 #[derive(Debug, Serialize)]
@@ -70,10 +76,6 @@ struct SubmitTaskResp {
 }
 
 async fn submit_task(State(s): State<AppState>, Json(req): Json<SubmitTaskReq>) -> Response {
-    // WP-5: validate `template_id` against the signed template catalog. The
-    // catalog only resolves a manifest whose signature verifies AND whose
-    // publisher is trusted, so an unknown/tampered/untrusted template is
-    // rejected with 400 `TASK_TEMPLATE_NOT_FOUND` (08 error codes, S4).
     let template_id = match req.template_id.as_deref() {
         Some(id) if !id.is_empty() => id,
         _ => {
@@ -84,14 +86,30 @@ async fn submit_task(State(s): State<AppState>, Json(req): Json<SubmitTaskReq>) 
                 .into_response();
         }
     };
-    if !s.templates.contains(template_id) {
+    let Some(manifest) = s.templates.get(template_id) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "TASK_TEMPLATE_NOT_FOUND" })),
         )
             .into_response();
+    };
+    let input = if req.inputs.is_empty() {
+        req.params
+    } else {
+        let mut input = req.inputs;
+        input.insert("params".into(), req.params);
+        serde_json::Value::Object(input)
+    };
+    if let Err(e) = manifest.validate_input(&input) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "TASK_INPUT_INVALID_SCHEMA",
+                "message": e.to_string(),
+            })),
+        )
+            .into_response();
     }
-    let _ = req.params;
     let task_id = uuid::Uuid::new_v4().to_string();
     match s.queue.push(&task_id).await {
         Ok(()) => (
