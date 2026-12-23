@@ -45,3 +45,4 @@ rcgen = { version = "0.13", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
 xmatr-templates = { path = "../xmatr-templates" }
+xmatr-certgen = { path = "../xmatr-certgen" }

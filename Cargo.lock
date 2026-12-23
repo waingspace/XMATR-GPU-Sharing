@@ -3023,6 +3023,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xmatr-certgen"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rcgen",
+ "ring",
+ "thiserror 2.0.21",
+ "time",
+ "x509-parser",
+ "xmatr-protocol",
+]
+
+[[package]]
 name = "xmatr-control-plane"
 version = "0.1.0"
 dependencies = [
@@ -3049,6 +3062,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "x509-parser",
+ "xmatr-certgen",
  "xmatr-protocol",
  "xmatr-templates",
 ]

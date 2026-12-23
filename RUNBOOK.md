@@ -13,9 +13,10 @@ internal platform parameters.
 ```sh
 cp .env.example .env            # fill in REQUIRED values (XMATR_API_HOST,
                                 # POSTGRES_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY)
-sudo ./scripts/gen_certs.sh     # writes certs/{ca,server}.{crt,key}; sets
-                                # certs/server.key to group 10001 / 0640 so the
-                                # non-root api container (uid 10001) can read it
+sudo ./scripts/gen_certs.sh     # writes certs/{ca,server,node}.{crt,key} +
+                                # certs/node-identity.key; sets certs/server.key
+                                # to group 10001 / 0640 so the non-root api
+                                # container (uid 10001) can read it
 docker compose up -d
 docker compose ps               # all services healthy
 curl -s http://127.0.0.1:8090/health
@@ -61,11 +62,13 @@ Desktop, bind-mount ownership is mapped to the container process, so the key is
 readable once group 10001 exists; on Linux the host group assignment is what
 the container sees.
 
-> Node client-cert issuance with a full-length node_id CN exceeds the X.520
-> 64-char ub-common-name limit that the `openssl` CLI enforces. The production
-> node-cert signing flow (programmatically issuing certs with the full-length
-> node_id CN, bypassing that CLI limit) is **not yet implemented**; `gen_certs.sh`
-> issues only a short placeholder-CN sample cert for local smoke tests.
+> Node client-cert issuance with a full-length `node_id` CN
+> (`node-ed25519-pubkey-` + 64 hex = 84 chars) exceeds the X.520 64-char
+> `ub-common-name` limit the `openssl` CLI enforces, so `gen_certs.sh` issues the
+> node cert through the `xmatr-certgen` binary (rcgen) instead. The resulting
+> cert carries the full `node_id` CN and `clientAuth` EKU and is accepted by
+> `NODE_REGISTER`. This covers local/dev issuance only; production signing from a
+> real CA is out of scope for this script.
 
 ### WFP rule audit (Windows nodes)
 

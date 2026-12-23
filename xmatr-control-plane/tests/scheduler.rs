@@ -78,3 +78,36 @@ async fn scheduler_requeues_when_no_node_online() {
     let requeued = queue.pop().await.unwrap();
     assert_eq!(requeued, "task-orphan");
 }
+
+/// A node can be registered (and therefore picked) while its outbound channel
+/// is already gone — e.g. the connection dropped before `mark_offline` ran.
+/// `tick` must detect the failed send and requeue the task instead of losing
+/// it (the "node channel gone; requeue" branch in `scheduler.rs`).
+#[tokio::test]
+async fn scheduler_requeues_when_node_channel_is_gone() {
+    let queue: Arc<dyn TaskQueue> = Arc::new(MemoryTaskQueue::new());
+    let registry = NodeRegistry::new();
+    let node_rx = register_dummy(&registry, "node-1").await;
+    // Drop the receiver: the registry still lists the node online, so
+    // `pick_for` selects it, but `registry.send` must fail.
+    drop(node_rx);
+
+    // S1: pin the precondition — node-1 is still picked, so this exercises the
+    // dead-channel requeue branch rather than the no-node branch. If pick_for
+    // ever returned None for a dead-but-listed channel, this test would silently
+    // stop covering the target branch.
+    assert_eq!(
+        registry.pick_for("task-001").await.as_deref(),
+        Some("node-1")
+    );
+
+    let scheduler = Scheduler::new(queue.clone(), registry);
+    queue.push("task-001").await.unwrap();
+
+    let assigned = scheduler.tick().await.unwrap();
+    assert!(assigned.is_none(), "dead channel → no assignment");
+
+    // Task must be back in the queue for a later attempt.
+    let requeued = queue.pop().await.unwrap();
+    assert_eq!(requeued, "task-001");
+}
