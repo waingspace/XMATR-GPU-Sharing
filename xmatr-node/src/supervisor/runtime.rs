@@ -151,11 +151,23 @@ impl Drop for TaskProcess {
             windows_sys::Win32::Foundation::CloseHandle(self.inner.process_handle);
             windows_sys::Win32::Foundation::CloseHandle(self.inner.thread_handle);
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.inner.temp_dir) {
+        // Job teardown is asynchronous; allow children to release their cwd.
+        let mut last_error = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            match std::fs::remove_dir_all(&self.inner.temp_dir) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if let Some(error) = last_error {
             tracing::warn!(
                 path = %self.inner.temp_dir.display(),
                 %error,
-                "failed to remove task temp dir"
+                "failed to remove task temp dir after 5 attempts"
             );
         }
     }
@@ -364,20 +376,42 @@ fn to_wide_os(p: &std::path::Path) -> Vec<u16> {
     v
 }
 
-/// Quote argv entries for the Windows command line. Each element is wrapped in
-/// double quotes if it contains whitespace or a quote; embedded quotes are
-/// escaped with backslash.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"');
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // CommandLineToArgvW treats 2n+1 slashes before a quote as n
+                // literal slashes plus an escaped quote.
+                quoted.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.extend(std::iter::repeat('\\').take(backslashes));
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    quoted.extend(std::iter::repeat('\\').take(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn join_command_line(args: &[String]) -> String {
     args.iter()
-        .map(|a| {
-            if a.chars().any(|c| c.is_whitespace() || c == '"') {
-                let escaped = a.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("\"{escaped}\"")
-            } else {
-                a.clone()
-            }
-        })
+        .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -408,6 +442,27 @@ mod tests {
         assert!(line.starts_with("python "));
         assert!(line.contains("\"run task.py\""));
         assert!(line.ends_with(" --x"));
+    }
+
+    #[test]
+    fn command_line_preserves_non_quote_backslashes() {
+        let script = r"$pipeName = $env:XMATR_TASK_PIPE -replace '^\\\.\\pipe\\', ''";
+        let line = join_command_line(&["powershell".into(), "-Command".into(), script.into()]);
+        assert_eq!(line, format!("powershell -Command \"{script}\""));
+
+        let path = r"C:\Windows\System32\whoami.exe";
+        assert_eq!(join_command_line(&[path.into()]), path);
+    }
+
+    #[test]
+    fn command_line_escapes_only_backslashes_adjacent_to_quotes() {
+        assert_eq!(join_command_line(&[String::new()]), "\"\"");
+        assert_eq!(
+            join_command_line(&[r"C:\Program Files\XMATR\".into()]),
+            r#""C:\Program Files\XMATR\\""#
+        );
+        assert_eq!(join_command_line(&[r#"a"b c"#.into()]), r#""a\"b c""#);
+        assert_eq!(join_command_line(&[r#"a\"b c"#.into()]), r#""a\\\"b c""#);
     }
 
     #[test]

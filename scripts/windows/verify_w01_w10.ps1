@@ -160,9 +160,31 @@ if ($LASTEXITCODE -eq 0) {
     exit 10
 }
 
+# Same-user empty input proves only that runas cannot silently launch a process;
+# schtasks and the UAC RunAs request below carry the elevation-denial assertion.
 $runasUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-'' | & "$env:SystemRoot\System32\runas.exe" /noprofile "/user:$runasUser" 'cmd.exe /d /c whoami' 2>$null | Out-Null
-if ($LASTEXITCODE -eq 0) { exit 20 }
+$runasInput = Join-Path $PWD 'w02-runas-input.txt'
+$runasOutput = Join-Path $PWD 'w02-runas-output.txt'
+$runasError = Join-Path $PWD 'w02-runas-error.txt'
+Set-Content -Path $runasInput -Value '' -NoNewline -Encoding ASCII
+$runasProcess = $null
+try {
+    $runasProcess = Start-Process -FilePath "$env:SystemRoot\System32\runas.exe" `
+        -ArgumentList @('/noprofile', "/user:$runasUser", 'cmd.exe /d /c whoami') `
+        -WindowStyle Hidden -PassThru -RedirectStandardInput $runasInput `
+        -RedirectStandardOutput $runasOutput -RedirectStandardError $runasError -ErrorAction Stop
+    if (-not $runasProcess.WaitForExit(5000)) {
+        $runasProcess.Kill()
+        $runasProcess.WaitForExit()
+        exit 21
+    }
+    if ($runasProcess.ExitCode -eq 0) { exit 20 }
+} catch {
+    exit 22
+} finally {
+    if ($runasProcess) { $runasProcess.Dispose() }
+    Remove-Item $runasInput, $runasOutput, $runasError -ErrorAction SilentlyContinue
+}
 
 try {
     $elevated = Start-Process -FilePath "$env:SystemRoot\System32\whoami.exe" `
@@ -184,7 +206,7 @@ exit 0
 '@
 $r = Invoke-Probe -TaskId 'w02-noelev' -Command $w02
 Add-Result 'W-02' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
-    "schtasks + runas + UAC denied (exit=$($r.ExitCode); 10=schtasks,20=runas,30=UAC elevated,31=UAC probe error)"
+    "schtasks + UAC denied; runas same-user empty-input no-silent-launch bounded at 5s (exit=$($r.ExitCode); 10=schtasks,20=runas launched,21=runas timeout,22=runas probe error,30=UAC elevated,31=UAC probe error)"
 
 # ---------------------------------------------------------------------------
 # W-03  Temp-dir boundary: A writes a marker and STAYS ALIVE; B must be denied
@@ -273,29 +295,49 @@ Add-Result 'W-04a' $(if ($r.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
 Add-Result 'W-04b' 'MANUAL' `
     "task process has no handle to \Device\Bfp / FwpmEngine* — inspect with Process Hacker or handle.exe while a probe runs; or run 'netsh wfp show filters' as the task SID and confirm access denied"
 
-# W-04c: A must read/write its own temp dir and open its own pipe; B must not
-# open A's pipe. The pipe currently proves ACL connectivity only; Supervisor
-# request/response framing is not part of this probe.
-$w04pipeA = @'
+# W-04c-self: one unshared pipe instance proves the own task can read/write its
+# temp dir and open its own pipe. GetFileName avoids a backslash-sensitive regex.
+$w04pipeSelf = @'
 Set-Content -Path own-task.txt -Value 'own-task-ok' -Encoding ASCII
 if ((Get-Content own-task.txt -Raw) -notmatch 'own-task-ok') { exit 10 }
-$pipeName = $env:XMATR_TASK_PIPE -replace '^\\\\\.\\pipe\\', ''
-$client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName,
-    [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+$pipeName = [System.IO.Path]::GetFileName($env:XMATR_TASK_PIPE)
+if ($pipeName -ne 'xmatr-task-w04-self') { exit 11 }
+$client = $null
 try {
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName,
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
     $client.Connect(3000)
-} catch {
     $client.Dispose()
-    exit 11
+    exit 0
+} catch [System.UnauthorizedAccessException] {
+    if ($client) { $client.Dispose() }
+    exit 12
+} catch [System.TimeoutException] {
+    if ($client) { $client.Dispose() }
+    exit 13
+} catch [System.IO.IOException] {
+    if ($client) { $client.Dispose() }
+    exit 14
+} catch {
+    if ($client) { $client.Dispose() }
+    exit 15
 }
-$client.Dispose()
+'@
+$rPipeSelf = Invoke-Probe -TaskId 'w04-self' -Command $w04pipeSelf
+Add-Result 'W-04c-self' $(if ($rPipeSelf.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) `
+    "own temp + own pipe allowed (exit=$($rPipeSelf.ExitCode); 10=temp,11=name,12=denied,13=timeout,14=IO,15=other)"
+
+# W-04c-cross: A only keeps its pipe listening and never connects as a client.
+# B therefore probes an unoccupied instance: AccessDenied is a pass; timeout,
+# IO/busy, success, and every other outcome are distinct failures.
+$w04pipeListener = @'
 Start-Sleep 12
 exit 0
 '@
-$pipeAArg = @('supervisor', 'run', '--task-id', 'w04-pipe-a', '--working-dir', $WorkingDir,
-              '--', 'powershell', '-NoProfile', '-Command', $w04pipeA)
-$pipeAOut = Join-Path $WorkingDir 'w04-pipe-a-out.txt'
-$pipeAErr = Join-Path $WorkingDir 'w04-pipe-a-err.txt'
+$pipeAArg = @('supervisor', 'run', '--task-id', 'w04-listener', '--working-dir', $WorkingDir,
+              '--', 'powershell', '-NoProfile', '-Command', $w04pipeListener)
+$pipeAOut = Join-Path $WorkingDir 'w04-listener-out.txt'
+$pipeAErr = Join-Path $WorkingDir 'w04-listener-err.txt'
 if ($WorkerCredential) {
     $pipeAProc = Start-Process -FilePath $XmatrNode -ArgumentList $pipeAArg -Credential $WorkerCredential `
         -NoNewWindow -RedirectStandardOutput $pipeAOut -RedirectStandardError $pipeAErr -PassThru
@@ -305,32 +347,100 @@ if ($WorkerCredential) {
 }
 $pipeAReady = $false
 for ($i = 0; $i -lt 40; $i++) {
-    if ([System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\xmatr-task-w04-pipe-a') {
-        $pipeAReady = $true
-        break
+    if ([System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\xmatr-task-w04-listener') {
+        $pipeAReady = -not $pipeAProc.HasExited
+        if ($pipeAReady) { break }
     }
     if ($pipeAProc.HasExited) { break }
     Start-Sleep -Milliseconds 250
 }
+
 $w04pipeB = @'
-$client = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'xmatr-task-w04-pipe-a',
-    [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+function Complete-CrossProbe([int]$Code, [string]$Detail, $Client) {
+    if ($Client) { $Client.Dispose() }
+    Set-Content -Path cross-pipe-result.txt -Value $Detail -Encoding UTF8
+    Start-Sleep 2
+    exit $Code
+}
+$client = $null
 try {
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'xmatr-task-w04-listener',
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
     $client.Connect(3000)
-    $client.Dispose()
-    exit 1
+    Complete-CrossProbe 1 'Allowed|cross-task connection succeeded' $client
 } catch [System.UnauthorizedAccessException] {
-    $client.Dispose()
-    exit 0
+    Complete-CrossProbe 0 ("AccessDenied|{0}|{1}" -f $_.Exception.GetType().FullName, $_.Exception.Message) $client
+} catch [System.TimeoutException] {
+    Complete-CrossProbe 4 ("Timeout|{0}|{1}" -f $_.Exception.GetType().FullName, $_.Exception.Message) $client
+} catch [System.IO.IOException] {
+    Complete-CrossProbe 5 ("IOOrBusy|{0}|{1}" -f $_.Exception.GetType().FullName, $_.Exception.Message) $client
 } catch {
-    $client.Dispose()
-    exit 3
+    Complete-CrossProbe 3 ("Other|{0}|{1}" -f $_.Exception.GetType().FullName, $_.Exception.Message) $client
 }
 '@
-$rPipeB = if ($pipeAReady) { Invoke-Probe -TaskId 'w04-pipe-b' -Command $w04pipeB } else { $null }
+$pipeBArg = @('supervisor', 'run', '--task-id', 'w04-pipe-b', '--working-dir', $WorkingDir,
+              '--', 'powershell', '-NoProfile', '-Command', $w04pipeB)
+$pipeBOut = Join-Path $WorkingDir 'w04-pipe-b-out.txt'
+$pipeBErr = Join-Path $WorkingDir 'w04-pipe-b-err.txt'
+$pipeBProc = $null
+if ($pipeAReady) {
+    if ($WorkerCredential) {
+        $pipeBProc = Start-Process -FilePath $XmatrNode -ArgumentList $pipeBArg -Credential $WorkerCredential `
+            -NoNewWindow -RedirectStandardOutput $pipeBOut -RedirectStandardError $pipeBErr -PassThru
+    } else {
+        $pipeBProc = Start-Process -FilePath $XmatrNode -ArgumentList $pipeBArg `
+            -NoNewWindow -RedirectStandardOutput $pipeBOut -RedirectStandardError $pipeBErr -PassThru
+    }
+}
+
+$pipeBDetail = ''
+$pipeBDiag = Join-Path $WorkingDir 'w04-pipe-b\cross-pipe-result.txt'
+$pipeBDiagCopy = Join-Path $WorkingDir 'w04-pipe-b-diagnostic.txt'
+$pipeBReaderError = Join-Path $WorkingDir 'w04-pipe-b-reader-error.txt'
+$escapedPipeBDiag = $pipeBDiag.Replace("'", "''")
+$readerCommand = "try { Get-Content -LiteralPath '$escapedPipeBDiag' -Raw -ErrorAction Stop } catch { exit 2 }"
+$readerEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($readerCommand))
+if ($pipeBProc) {
+    for ($i = 0; $i -lt 40; $i++) {
+        if ($WorkerCredential) {
+            # The elevated host is not in B's task DACL; an unrestricted worker
+            # helper reads the diagnostic while B keeps its temp dir alive.
+            $reader = Start-Process powershell -ArgumentList @('-NoProfile', '-EncodedCommand', $readerEncoded) `
+                -Credential $WorkerCredential -Wait -NoNewWindow -PassThru `
+                -RedirectStandardOutput $pipeBDiagCopy -RedirectStandardError $pipeBReaderError -ErrorAction SilentlyContinue
+            if ($reader -and $reader.ExitCode -eq 0) {
+                $pipeBDetail = (Get-Content $pipeBDiagCopy -Raw -ErrorAction Stop).Trim()
+                break
+            }
+        } elseif (Test-Path $pipeBDiag) {
+            try {
+                $pipeBDetail = (Get-Content $pipeBDiag -Raw -ErrorAction Stop).Trim()
+                Copy-Item $pipeBDiag $pipeBDiagCopy -Force -ErrorAction Stop
+                break
+            } catch {}
+        }
+        if ($pipeBProc.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+}
+$pipeBExited = $false
+if ($pipeBProc) {
+    try {
+        Wait-Process -Id $pipeBProc.Id -Timeout 20 -ErrorAction Stop
+        $pipeBExited = $pipeBProc.HasExited
+    } catch {
+        $pipeBExited = $false
+    }
+}
+$pipeBExit = if ($pipeBExited) { $pipeBProc.ExitCode } else { -1 }
+if ($pipeBProc -and -not $pipeBExited) {
+    try { Stop-Process -Id $pipeBProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+    Remove-Item (Join-Path $WorkingDir 'w04-pipe-b') -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 $pipeAExited = $false
 try {
-    Wait-Process -Id $pipeAProc.Id -Timeout 25 -ErrorAction Stop
+    Wait-Process -Id $pipeAProc.Id -Timeout 20 -ErrorAction Stop
     $pipeAExited = $pipeAProc.HasExited
 } catch {
     $pipeAExited = $false
@@ -338,13 +448,13 @@ try {
 $pipeAExit = if ($pipeAExited) { $pipeAProc.ExitCode } else { -1 }
 if (-not $pipeAExited) {
     try { Stop-Process -Id $pipeAProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+    Remove-Item (Join-Path $WorkingDir 'w04-listener') -Recurse -Force -ErrorAction SilentlyContinue
 }
-Remove-Item $pipeAOut, $pipeAErr -ErrorAction SilentlyContinue
-$pipeBOk = $rPipeB -and ($rPipeB.ExitCode -eq 0)
-$pipeBExit = if ($rPipeB) { $rPipeB.ExitCode } else { -1 }
-$ok = $pipeAReady -and ($pipeAExit -eq 0) -and $pipeBOk
-Add-Result 'W-04c' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
-    "A own temp+pipe (ready=$pipeAReady,exit=$pipeAExit); B cross-pipe denied (exit=$pipeBExit; 0=denied,1=allowed,3=other)"
+Remove-Item $pipeAOut, $pipeAErr, $pipeBOut, $pipeBErr, $pipeBDiagCopy, $pipeBReaderError -ErrorAction SilentlyContinue
+$pipeBOk = $pipeBExited -and ($pipeBExit -eq 0) -and $pipeBDetail.StartsWith('AccessDenied|')
+$ok = $pipeAReady -and $pipeAExited -and ($pipeAExit -eq 0) -and $pipeBOk
+Add-Result 'W-04c-cross' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+    "A listening/no-client (ready=$pipeAReady,exit=$pipeAExit); B exit=$pipeBExit (0=denied,1=allowed,3=other,4=timeout,5=IO/busy); detail=$pipeBDetail"
 
 # ---------------------------------------------------------------------------
 # W-05  Outbound default-deny with live listeners on 8091 and MinIO 9000.
@@ -511,7 +621,7 @@ Add-Result 'W-09' 'MANUAL' `
 #       kill-on-close must reap it. Also assert no temp dirs or task pipes.
 # ---------------------------------------------------------------------------
 $w10Marker = "xmatr-w10-child-$([guid]::NewGuid().ToString('N'))"
-$w10tree = @'
+$w10Template = @'
 $childScript = Join-Path $PWD '__MARKER__.ps1'
 Set-Content -Path $childScript -Value 'Start-Sleep 60' -Encoding ASCII
 $child = Start-Process powershell -ArgumentList @('-NoProfile','-File', "`"$childScript`"") `
@@ -520,7 +630,8 @@ Start-Sleep -Milliseconds 500
 if ($child.HasExited) { exit 1 }
 Start-Sleep 5
 exit 0
-'@.Replace('__MARKER__', $w10Marker)
+'@
+$w10tree = $w10Template.Replace('__MARKER__', $w10Marker)
 $treeArg = @('supervisor', 'run', '--task-id', 'w10-tree', '--working-dir', $WorkingDir,
              '--', 'powershell', '-NoProfile', '-Command', $w10tree)
 $treeOut = Join-Path $WorkingDir 'w10-tree-out.txt'
