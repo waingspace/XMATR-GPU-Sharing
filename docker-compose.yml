@@ -11,7 +11,8 @@
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Pinned by digest (spec 12 S3): reproducible, never :latest.
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${XMATR_PG_USER:-xmatr}
@@ -28,7 +29,8 @@ services:
       retries: 12
 
   redis:
-    image: redis:7-alpine
+    # Pinned by digest (spec 12 S3): reproducible, never :latest.
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
