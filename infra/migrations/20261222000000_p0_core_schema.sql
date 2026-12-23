@@ -9,6 +9,18 @@
 -- Table creation order respects foreign-key dependencies:
 --   organizations -> users -> nodes -> tasks -> task_attempts
 --   then outbox_events / audit_events / usage_records.
+--
+-- Migration discipline (append-only after the first persistent deploy):
+--   * Once this file has run against a persistent database, do NOT edit it.
+--     sqlx checksum-verifies applied versions in _sqlx_migrations, so editing
+--     an applied migration makes the control plane fail-fast at boot with a
+--     checksum mismatch until the database is rebuilt or _sqlx_migrations is
+--     reset. Put subsequent schema changes in a NEW timestamped file under
+--     infra/migrations/ instead.
+--   * IF NOT EXISTS only guards objects that do not exist yet; it silently
+--     skips an object that already exists with a *different* definition. To
+--     change an existing object, add a new migration that ALTERs it — never
+--     repoint this file's CREATE.
 
 -- organizations -------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS organizations (
@@ -133,13 +145,15 @@ CREATE INDEX IF NOT EXISTS idx_attempts_lease_expiry ON task_attempts(status, le
     WHERE status IN ('LEASED', 'PREPARING', 'RUNNING');
 
 -- outbox_events (append-only; the unique dispatch path outbox -> Redis) ------
+-- One row per event (a task attempt emits several); consumers deduplicate by
+-- `id` (at-least-once delivery). `payload` is required and carries the full
+-- event JSON — there is no per-aggregate idempotency column.
 CREATE TABLE IF NOT EXISTS outbox_events (
     id               BIGSERIAL PRIMARY KEY,
     aggregate_type   TEXT NOT NULL,
     aggregate_id     TEXT NOT NULL,
     event_type       TEXT NOT NULL,
-    payload          JSONB NOT NULL DEFAULT '{}',
-    idempotency_key  TEXT,
+    payload          JSONB NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     published_at     TIMESTAMPTZ,                     -- NULL = not yet delivered
     publish_attempts INTEGER NOT NULL DEFAULT 0,

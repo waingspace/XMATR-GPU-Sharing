@@ -73,13 +73,19 @@ async fn main() -> Result<()> {
         Some(url) => match db::connect_pool(url).await {
             Ok(pool) => {
                 info!("postgres pool connected");
-                if let Err(e) = db::run_migrations(&pool).await {
-                    error!(error = %e, "schema migration failed; db-backed features disabled");
-                    None
-                } else {
-                    info!("schema migrations applied");
-                    Some(pool)
-                }
+                // Fail-fast on a migration error (checksum mismatch / DDL
+                // error): the schema would be inconsistent, so continuing with
+                // db=None would silently accept tasks that can never be
+                // persisted. A *connection* failure (DB temporarily unreachable)
+                // is different and degrades gracefully in the arm below.
+                db::run_migrations(&pool).await.map_err(|e| {
+                    Error::Config(format!(
+                        "schema migration failed against {url}: {e}; refusing to start with an \
+                         inconsistent schema (reset _sqlx_migrations or rebuild the database, then restart)"
+                    ))
+                })?;
+                info!("schema migrations applied");
+                Some(pool)
             }
             Err(e) => {
                 error!(error = %e, "postgres unavailable; db-backed features disabled");
