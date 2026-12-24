@@ -158,14 +158,14 @@ mod tests {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::ffi::OsStr;
+    use std::ffi::{c_void, OsStr};
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
-        GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
+        GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL, PSID,
     };
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineGetSecurityInfo0, FwpmEngineOpen0, FwpmEngineSetSecurityInfo0,
@@ -182,12 +182,14 @@ mod windows {
         FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE,
-        SET_ACCESS, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_TYPE, TRUSTEE_W,
+        ConvertSidToStringSidW, ConvertStringSidToSidW, SetEntriesInAclW, EXPLICIT_ACCESS_W,
+        NO_MULTIPLE_TRUSTEE, SET_ACCESS, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+        TRUSTEE_TYPE, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetSecurityDescriptorLength, MakeSelfRelativeSD, ACL,
-        DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+        AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+        GetSecurityDescriptorLength, MakeSelfRelativeSD, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
@@ -198,7 +200,12 @@ mod windows {
     /// it. Never change this without migrating installed nodes.
     pub const XMATR_SUBLAYER_GUID: GUID = GUID::from_u128(0x9f3c2a1b_7e4d_4a6c_8b01_2d5e8f0a3c77);
 
-    const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+    /// Returned by `FwpmSubLayerDeleteByKey0` when no sublayer with the key
+    /// exists — treated as success during delete-first re-install.
+    const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
     /// Every WFP object-specific access right (union of all `FWPM_ACTRL_*`),
     /// used as the explicit mask for SYSTEM/Administrators. We use specific
@@ -292,6 +299,115 @@ mod windows {
         let mut v: Vec<u16> = OsStr::new(s).encode_wide().collect();
         v.push(0);
         v
+    }
+
+    /// Convert a SID to its `S-1-...` string form (BFE/LocalAlloc-allocated;
+    /// freed before returning). Returns `None` if conversion fails.
+    fn sid_to_string(sid: windows_sys::Win32::Foundation::PSID) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut pstr: windows_sys::core::PWSTR = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(sid, &mut pstr) };
+        if ok == 0 || pstr.is_null() {
+            return None;
+        }
+        let _guard = LocalAllocGuard(pstr as HLOCAL);
+        let mut len = 0usize;
+        unsafe {
+            let mut p = pstr;
+            while *p != 0 {
+                len += 1;
+                p = p.add(1);
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pstr, len) };
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    /// Walk a DACL and return a human-readable `ALLOW`/`DENY` list of each ACE's
+    /// access mask and trustee SID. Best-effort: unparseable ACEs are noted but
+    /// never panic. Used to surface the real engine DACL when verification fails.
+    fn dump_acl_aces(acl: *const ACL) -> String {
+        if acl.is_null() {
+            return "<null DACL>".to_string();
+        }
+        let mut info: ACL_SIZE_INFORMATION = unsafe { mem::zeroed() };
+        let ok = unsafe {
+            GetAclInformation(
+                acl,
+                &mut info as *mut _ as *mut c_void,
+                mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return format!("<GetAclInformation failed: {}>", unsafe { GetLastError() });
+        }
+        let mut out = format!("{} ACE(s):", info.AceCount);
+        for i in 0..info.AceCount {
+            let mut ace: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(acl, i, &mut ace) } == 0 {
+                continue;
+            }
+            let header = ace as *const ACE_HEADER;
+            let ace_type = unsafe { (*header).AceType };
+            match ace_type {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE => {
+                    let allowed = ace as *const ACCESS_ALLOWED_ACE;
+                    let mask = unsafe { (*allowed).Mask };
+                    // The SID is inline after the ACE header/mask, starting at
+                    // SidStart; cast its address to PSID.
+                    let sid = unsafe { &(*allowed).SidStart } as *const u32 as PSID;
+                    let sid_str = sid_to_string(sid).unwrap_or_else(|| "<?>".to_string());
+                    let kind = if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+                        "ALLOW"
+                    } else {
+                        "DENY"
+                    };
+                    out.push_str(&format!("\n  {kind} mask=0x{mask:08X} sid={sid_str}"));
+                }
+                other => out.push_str(&format!("\n  (ace_type={other})")),
+            }
+        }
+        out
+    }
+
+    /// True if `acl` contains an ACCESS_ALLOWED ACE granting exactly
+    /// `expected_mask` to the trustee whose SID string-equals `expected_sid`.
+    fn acl_has_allow_ace(acl: *const ACL, expected_sid: &str, expected_mask: u32) -> bool {
+        if acl.is_null() {
+            return false;
+        }
+        let mut info: ACL_SIZE_INFORMATION = unsafe { mem::zeroed() };
+        let ok = unsafe {
+            GetAclInformation(
+                acl,
+                &mut info as *mut _ as *mut c_void,
+                mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        for i in 0..info.AceCount {
+            let mut ace: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(acl, i, &mut ace) } == 0 {
+                continue;
+            }
+            let header = ace as *const ACE_HEADER;
+            if unsafe { (*header).AceType } != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            let allowed = ace as *const ACCESS_ALLOWED_ACE;
+            let mask = unsafe { (*allowed).Mask };
+            let sid = unsafe { &(*allowed).SidStart } as *const u32 as PSID;
+            if mask == expected_mask && sid_to_string(sid).as_deref() == Some(expected_sid) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Build a self-relative security descriptor byte blob from an SDDL string,
@@ -410,30 +526,29 @@ mod windows {
             );
             let sd_guard = sddl_to_security_descriptor(&sddl)?;
             self.txn(|_| {
-                let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
-                if rc == FWP_E_ALREADY_EXISTS {
-                    // FwpmSubLayerAdd0 does not update an existing object's
-                    // delegated SD, and `netsh wfp delete sublayer` does not
-                    // exist on Windows, so delete by key and re-add to apply the
-                    // corrected SD (idempotent re-install).
-                    let del =
-                        unsafe { FwpmSubLayerDeleteByKey0(self.handle, &XMATR_SUBLAYER_GUID) };
-                    if del != 0 {
-                        return Err(Error::Policy(format!(
-                            "FwpmSubLayerDeleteByKey0 failed: 0x{del:08X}"
-                        )));
-                    }
-                    let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
-                    if rc != 0 {
-                        return Err(Error::Policy(format!(
-                            "FwpmSubLayerAdd0 (recreate) failed: 0x{rc:08X}"
-                        )));
-                    }
-                    return Ok(());
+                // Delete any pre-existing XMATR sublayer BEFORE adding. A node
+                // first installed by an earlier code version may still carry a
+                // sublayer whose delegated SD denies even Administrators (old
+                // SDDL `D:P(A;;GA;;;SY)(A;;GA;;;<worker>)` omitted BA and used
+                // unmapped `GA` masks). On such an object `FwpmSubLayerAdd0`
+                // fails the existing-object access check with 0x5 *before* it
+                // would return `FWP_E_ALREADY_EXISTS`, so we cannot key the
+                // delete off `ALREADY_EXISTS` — delete unconditionally first.
+                // `0` (deleted) and `FWP_E_SUBLAYER_NOT_FOUND` (nothing to
+                // delete) are both OK; any other code means the old object's SD
+                // refused even DELETE and is surfaced here (distinguishes
+                // "old sublayer SD denies delete" from "engine DACL broken").
+                let del = unsafe { FwpmSubLayerDeleteByKey0(self.handle, &XMATR_SUBLAYER_GUID) };
+                if del != 0 && del != FWP_E_SUBLAYER_NOT_FOUND {
+                    return Err(Error::Policy(format!(
+                        "FwpmSubLayerDeleteByKey0 failed: 0x{del:08X} \
+                         (old sublayer SD likely denies DELETE; check engine DACL verification above)"
+                    )));
                 }
+                let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
                 if rc != 0 {
                     return Err(Error::Policy(format!(
-                        "FwpmSubLayerAdd0 failed: 0x{rc:08X}"
+                        "FwpmSubLayerAdd0 failed: 0x{rc:08X} (prior delete-by-key was 0x{del:08X})"
                     )));
                 }
                 Ok(())
@@ -538,6 +653,49 @@ mod windows {
             if rc != ERROR_SUCCESS {
                 return Err(Error::Policy(format!(
                     "FwpmEngineSetSecurityInfo0 failed: 0x{rc:08X}"
+                )));
+            }
+
+            // 6. Verify the write actually landed: re-read the engine DACL and
+            //    confirm the Administrators and worker ACEs are present with the
+            //    expected explicit masks. If a prior broken `GA` write (or
+            //    something else) left the engine DACL in a state that
+            //    SetSecurityInfo silently did not fix, surface the real ACE list
+            //    so the operator can see exactly what is there.
+            let mut sd2: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let rc = unsafe {
+                FwpmEngineGetSecurityInfo0(
+                    self.handle,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut sd2,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(Error::Policy(format!(
+                    "FwpmEngineGetSecurityInfo0 (verify) failed: 0x{rc:08X}"
+                )));
+            }
+            let _sd2_guard = LocalAllocGuard(sd2 as HLOCAL);
+            let mut present = 0i32;
+            let mut acl2: *mut ACL = ptr::null_mut();
+            let mut defaulted = 0i32;
+            unsafe { GetSecurityDescriptorDacl(sd2, &mut present, &mut acl2, &mut defaulted) };
+            let acl2: *const ACL = if present != 0 && !acl2.is_null() {
+                acl2 as *const ACL
+            } else {
+                ptr::null()
+            };
+            let ba_ok = acl_has_allow_ace(acl2, "S-1-5-32-544", FWPM_ACTRL_ALL);
+            let worker_ok = acl_has_allow_ace(acl2, worker_sid, FWPM_ACTRL_ENGINE_WORKER);
+            if !ba_ok || !worker_ok {
+                return Err(Error::Policy(format!(
+                    "engine DACL verification failed (Administrators_full={ba_ok}, \
+                     worker_masked={worker_ok}); current engine ACEs:{}",
+                    dump_acl_aces(acl2)
                 )));
             }
             Ok(())
