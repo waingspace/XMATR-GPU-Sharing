@@ -179,7 +179,7 @@ mod windows {
     };
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorLength, MakeSelfRelativeSD, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
@@ -337,6 +337,11 @@ mod windows {
             // Protected DACL: SYSTEM + Administrators keep full control; the
             // worker gets only the rights above. Inheritance is broken (D:P) so
             // no other principal is granted engine access implicitly.
+            //
+            // NOTE: FwpmEngineSetSecurityInfo0 rejects PROTECTED_DACL_SECURITY_INFORMATION
+            // (returns 0x8032001E = FWP_E_INVALID_FLAGS); only DACL_SECURITY_INFORMATION
+            // is accepted. The engine object has no parent container to inherit from,
+            // so the explicit ACE set is already the effective minimal-permission DACL.
             let sddl =
                 format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{worker_rights:08x};;;{worker_sid})");
             let sd_guard = sddl_to_security_descriptor(&sddl)?;
@@ -349,7 +354,7 @@ mod windows {
             let rc = unsafe {
                 FwpmEngineSetSecurityInfo0(
                     self.handle,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    DACL_SECURITY_INFORMATION,
                     ptr::null(),
                     ptr::null(),
                     dacl,
