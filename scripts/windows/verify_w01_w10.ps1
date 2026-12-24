@@ -311,6 +311,13 @@ Add-Result 'W-03' $(if ($aReady -and $r.ExitCode -eq 0 -and $aExited) { 'PASS' }
 # ---------------------------------------------------------------------------
 $secretsDir = Join-Path $WorkingDir 'secrets'
 New-Item -ItemType Directory -Force -Path $secretsDir | Out-Null
+# A previous run (or a failed one) leaves the W-04 protected SYSTEM+worker-only
+# DACL on this dir and key; that denies the elevated admin WRITE_DATA on rerun
+# (Set-Content 'Access denied', script aborts under ErrorActionPreference=Stop).
+# The elevated admin owns the directory, so restore Administrators full control
+# (propagated) before rewriting the key — then re-apply the test ACL below.
+icacls $secretsDir /grant "*S-1-5-32-544:(OI)(CI)F" /T /C | Out-Null
+Remove-Item (Join-Path $secretsDir 'node-identity.key') -Force -ErrorAction SilentlyContinue
 Set-Content -Path (Join-Path $secretsDir 'node-identity.key') -Value 'PRIVATE' -Encoding ASCII
 if ($workerSid) {
     # Only SYSTEM (full) and the worker service account (read) may access the
@@ -803,6 +810,13 @@ if (-not $WorkerCredential) {
 }
 
 # Clean up our own scratch (task temp dirs already removed by supervisor Drop).
-Remove-Item (Join-Path $WorkingDir 'secrets') -Recurse -Force -ErrorAction SilentlyContinue
+# The W-04 ACL deliberately omits Administrators, so grant access (propagated)
+# before removal; otherwise Remove-Item fails silently and the next run trips
+# on the leftover protected secrets dir.
+$secretsDir = Join-Path $WorkingDir 'secrets'
+if (Test-Path $secretsDir) {
+    icacls $secretsDir /grant "*S-1-5-32-544:(OI)(CI)F" /T /C | Out-Null
+    Remove-Item $secretsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($autoFail) { exit 1 } else { exit 0 }
