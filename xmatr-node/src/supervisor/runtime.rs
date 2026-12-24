@@ -210,8 +210,9 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
 
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessWithTokenW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE, PROCESS_INFORMATION,
+        STARTUPINFOW,
     };
 
     let task_sid = task_sid_string(&cfg.task_id);
@@ -222,6 +223,10 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     let temp_dir = cfg.working_dir.join(&cfg.task_id);
     std::fs::create_dir_all(&temp_dir)?;
     apply_sddl_to_path(&temp_dir, &temp_dir_sddl(&task_sid, &worker_sid)?)?;
+    // W-10: if any later step fails (WFP/token/CreateProcess), remove the temp
+    // dir on the way out instead of leaking it. Disarmed once launch succeeds;
+    // the running TaskProcess owns teardown from then on.
+    let mut scratch_cleanup = TempDirCleanup::new(temp_dir.clone());
 
     // 2. Job Object (process/memory/CPU/duration limits + kill-on-close). W-06/W-07.
     let job = JobObject::create(&limits_cfg)?;
@@ -254,14 +259,18 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
 
     let creation_flags: u32 =
         CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    // CreateProcessWithTokenW (not CreateProcessAsUserW): the latter requires
+    // SeIncreaseQuotaPrivilege / SeAssignPrimaryTokenPrivilege, which a plain
+    // non-admin worker does not hold (gle=1314 ERROR_PRIVILEGE_NOT_HELD).
+    // CreateProcessWithTokenW creates the process as the token's user via the
+    // secondary logon service and does NOT need those privileges, so the worker
+    // can spawn under its own restricted token without extra node privileges.
     let ok = unsafe {
-        CreateProcessAsUserW(
+        CreateProcessWithTokenW(
             token.handle(),
+            LOGON_WITH_PROFILE,
             ptr::null(),
             cmd_wide.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            0, // bInheritHandles = FALSE: the pipe is not inherited by the task
             creation_flags,
             env_block.as_ptr() as *const _,
             cwd_wide.as_ptr(),
@@ -272,7 +281,7 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
     if ok == 0 {
         let gle = unsafe { GetLastError() };
         return Err(Error::Policy(format!(
-            "CreateProcessAsUserW failed: gle={gle} (task {})",
+            "CreateProcessWithTokenW failed: gle={gle} (task {})",
             cfg.task_id
         )));
     }
@@ -297,6 +306,9 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
         WatchdogConfig::from_limits(&cfg.limits),
     );
 
+    // Launch succeeded: the TaskProcess now owns teardown of the temp dir.
+    scratch_cleanup.disarm();
+
     Ok(TaskProcess {
         inner: TaskProcessInner {
             process_handle: pi.hProcess,
@@ -311,6 +323,41 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
             watchdog,
         },
     })
+}
+
+/// Best-effort removal of the per-task temp dir when a launch fails partway.
+/// Armed on construction; `disarm()` once the running TaskProcess takes over.
+#[cfg(windows)]
+struct TempDirCleanup {
+    dir: PathBuf,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl TempDirCleanup {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %self.dir.display(),
+                        %error,
+                        "failed to clean up task temp dir after launch failure"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -354,7 +401,7 @@ fn task_environment(env: &[(String, String)], pipe_name: &str) -> Vec<(String, S
     sanitized
 }
 
-/// Build the Unicode environment block for CreateProcessAsUserW:
+/// Build the Unicode environment block for CreateProcessWithTokenW:
 /// `NAME=VALUE\0` pairs followed by an extra `\0`, UTF-16, sanitized through
 /// the env policy.
 #[cfg(windows)]

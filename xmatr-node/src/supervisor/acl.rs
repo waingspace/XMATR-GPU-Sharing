@@ -125,6 +125,15 @@ mod windows {
         Ok(SdGuard(sd))
     }
 
+    impl SdGuard {
+        /// Borrow the DACL pointer from this self-relative security descriptor.
+        /// Returns null when the SD has no DACL. The pointer is only valid while
+        /// this guard is alive (used for `FwpmEngineSetSecurityInfo0`).
+        pub fn dacl_ptr(&self) -> *const ACL {
+            unsafe { descriptor_dacl(self.0) }
+        }
+    }
+
     /// Extract the DACL pointer from a self-relative security descriptor.
     unsafe fn descriptor_dacl(sd: PSECURITY_DESCRIPTOR) -> *const ACL {
         let mut present = 0i32;

@@ -166,9 +166,11 @@ mod windows {
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE};
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
-        FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
-        FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+        FwpmEngineClose0, FwpmEngineOpen0, FwpmEngineSetSecurityInfo0, FwpmFilterAdd0,
+        FwpmFilterDeleteByKey0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
+        FwpmTransactionCommit0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_ACTRL_BEGIN_READ_TXN,
+        FWPM_ACTRL_BEGIN_WRITE_TXN, FWPM_ACTRL_ENUM, FWPM_ACTRL_OPEN, FWPM_ACTRL_READ,
+        FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
         FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
         FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0,
@@ -176,7 +178,8 @@ mod windows {
         FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorLength, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR,
+        GetSecurityDescriptorLength, MakeSelfRelativeSD, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
@@ -283,6 +286,11 @@ mod windows {
         /// WFP access. Must be called through a PERSISTENT engine so the
         /// sublayer survives the installer exit (persistent sublayer).
         pub fn ensure_sublayer(&self, worker_sid: &str) -> Result<()> {
+            // Grant engine-level open/transaction rights FIRST, so the
+            // non-admin worker can drive the BFP engine at all. Then register
+            // the sublayer with its delegated SD scoping filter add/remove to
+            // the XMATR sublayer only.
+            self.set_engine_security(worker_sid)?;
             let name = to_wide("XMATR Task Isolation");
             let desc = to_wide("Per-task outbound permit/block sublayer");
             let mut sub = unsafe { mem::zeroed::<FWPM_SUBLAYER0>() };
@@ -306,6 +314,54 @@ mod windows {
                 Ok(())
             })
             .map(|_| ())
+        }
+
+        /// Grant the worker account the engine-level rights it needs to open the
+        /// BFP engine and run read/write transactions. Without this, the
+        /// sublayer's delegated SD only governs sublayer/filter *objects* —
+        /// `FwpmEngineOpen0`/`FwpmTransactionBegin0` are checked against the BFP
+        /// engine's own DACL, which by default denies non-admins
+        /// (`FwpmTransactionBegin0 failed: 0x00000005` / ERROR_ACCESS_DENIED).
+        ///
+        /// Least privilege: only OPEN + READ + ENUM + BEGIN_READ_TXN +
+        /// BEGIN_WRITE_TXN for the worker. I deliberately do NOT grant the
+        /// machine-wide WRITE/ADD bits, so the worker can add/remove filters
+        /// only inside the delegated XMATR sublayer (whose SD it owns), not in
+        /// arbitrary other sublayers/layers. Requires an elevated handle.
+        pub fn set_engine_security(&self, worker_sid: &str) -> Result<()> {
+            let worker_rights = FWPM_ACTRL_OPEN
+                | FWPM_ACTRL_READ
+                | FWPM_ACTRL_ENUM
+                | FWPM_ACTRL_BEGIN_READ_TXN
+                | FWPM_ACTRL_BEGIN_WRITE_TXN;
+            // Protected DACL: SYSTEM + Administrators keep full control; the
+            // worker gets only the rights above. Inheritance is broken (D:P) so
+            // no other principal is granted engine access implicitly.
+            let sddl =
+                format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{worker_rights:08x};;;{worker_sid})");
+            let sd_guard = sddl_to_security_descriptor(&sddl)?;
+            let dacl = sd_guard.dacl_ptr();
+            if dacl.is_null() {
+                return Err(Error::Policy(format!(
+                    "engine SDDL produced no DACL: {sddl}"
+                )));
+            }
+            let rc = unsafe {
+                FwpmEngineSetSecurityInfo0(
+                    self.handle,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null(),
+                    ptr::null(),
+                    dacl,
+                    ptr::null(),
+                )
+            };
+            if rc != 0 {
+                return Err(Error::Policy(format!(
+                    "FwpmEngineSetSecurityInfo0 failed: 0x{rc:08X}"
+                )));
+            }
+            Ok(())
         }
 
         /// Add the per-task permit/block filters, each scoped to `task_sid` via
