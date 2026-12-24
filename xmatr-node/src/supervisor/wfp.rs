@@ -165,7 +165,8 @@ mod windows {
 
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
-        GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL, PSID,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL, LUID, PSID,
     };
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineGetSecurityInfo0, FwpmEngineOpen0, FwpmEngineSetSecurityInfo0,
@@ -187,11 +188,15 @@ mod windows {
         TRUSTEE_TYPE, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorLength, MakeSelfRelativeSD, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+        AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorLength, LookupPrivilegeValueW,
+        MakeSelfRelativeSD, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+        SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use crate::supervisor::acl::sddl_to_security_descriptor;
 
@@ -207,13 +212,26 @@ mod windows {
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
-    /// Every WFP object-specific access right (union of all `FWPM_ACTRL_*`),
-    /// used as the explicit mask for SYSTEM/Administrators. We use specific
-    /// `FWPM_ACTRL_*` bits rather than generic-right masks (`GENERIC_ALL`/`GA`)
-    /// because WFP's engine access check does not map generic rights for the
-    /// engine object: a `GA` ACE grants nothing checkable and denies even
-    /// admins (`FwpmSubLayerAdd0` / `netsh wfp show state` → 0x00000005).
-    const FWPM_ACTRL_ALL: u32 = FWPM_ACTRL_ADD
+    /// Standard rights (Win32 STANDARD_RIGHTS_ALL): DELETE | READ_CONTROL |
+    /// WRITE_DAC | WRITE_OWNER | SYNCHRONIZE. WFP object access checks require
+    /// these alongside the `FWPM_ACTRL_*` specific bits — a mask of only
+    /// `FWPM_ACTRL_*` (e.g. 0x7FF) deliberately strips READ_CONTROL/WRITE_DAC,
+    /// so after `SetEntriesInAclW(SET_ACCESS)` replaces the existing
+    /// Administrators ACE, admins lose the ability to read or rewrite the
+    /// object's SD (`FwpmEngineGetSecurityInfo0` / `netsh wfp show state` →
+    /// 0x00000005). Always OR these in for manageable principals.
+    const STD_RIGHTS_ALL: u32 = 0x001F_0000;
+    const STD_READ_CONTROL: u32 = 0x0002_0000;
+
+    /// Every WFP object-specific access right plus standard rights, used as the
+    /// explicit mask for SYSTEM/Administrators. We use specific `FWPM_ACTRL_*`
+    /// bits rather than generic-right masks (`GENERIC_ALL`/`GA`) because WFP's
+    /// engine access check does not map generic rights: a `GA` ACE grants
+    /// nothing checkable and denies even admins
+    /// (`FwpmSubLayerAdd0` / `netsh wfp show state` → 0x00000005).
+    /// == STD_RIGHTS_ALL | 0x7FF == 0x001F07FF
+    const FWPM_ACTRL_ALL: u32 = STD_RIGHTS_ALL
+        | FWPM_ACTRL_ADD
         | FWPM_ACTRL_ADD_LINK
         | FWPM_ACTRL_BEGIN_READ_TXN
         | FWPM_ACTRL_BEGIN_WRITE_TXN
@@ -223,22 +241,25 @@ mod windows {
         | FWPM_ACTRL_READ
         | FWPM_ACTRL_READ_STATS
         | FWPM_ACTRL_SUBSCRIBE
-        | FWPM_ACTRL_WRITE; // == 0x7FF
+        | FWPM_ACTRL_WRITE;
 
-    /// Engine rights the non-admin worker needs: open the engine, read/enum, and
-    /// begin read/write transactions. Deliberately excludes machine-wide
-    /// ADD/WRITE: the worker may add filters only inside the XMATR sublayer,
-    /// whose sublayer SD grants those rights, not in other sublayers/layers.
-    const FWPM_ACTRL_ENGINE_WORKER: u32 = FWPM_ACTRL_OPEN
+    /// Engine rights the non-admin worker needs: READ_CONTROL (so it can read
+    /// the engine SD / run diagnostics) plus open, read/enum, and begin
+    /// read/write transactions. Deliberately excludes WRITE_DAC/WRITE_OWNER and
+    /// machine-wide ADD/WRITE: the worker may add filters only inside the XMATR
+    /// sublayer, whose sublayer SD grants those rights, not in other
+    /// sublayers/layers. == STD_READ_CONTROL | 0xEC == 0x000200EC
+    const FWPM_ACTRL_ENGINE_WORKER: u32 = STD_READ_CONTROL
+        | FWPM_ACTRL_OPEN
         | FWPM_ACTRL_READ
         | FWPM_ACTRL_ENUM
         | FWPM_ACTRL_BEGIN_READ_TXN
-        | FWPM_ACTRL_BEGIN_WRITE_TXN; // == 0xEC
+        | FWPM_ACTRL_BEGIN_WRITE_TXN;
 
     /// Sublayer rights the worker needs to add and remove per-task filters inside
-    /// the XMATR sublayer.
+    /// the XMATR sublayer. == STD_READ_CONTROL | ADD|READ|ENUM|WRITE
     const FWPM_ACTRL_SUBLAYER_WORKER: u32 =
-        FWPM_ACTRL_ADD | FWPM_ACTRL_READ | FWPM_ACTRL_ENUM | FWPM_ACTRL_WRITE;
+        STD_READ_CONTROL | FWPM_ACTRL_ADD | FWPM_ACTRL_READ | FWPM_ACTRL_ENUM | FWPM_ACTRL_WRITE;
 
     /// RAII guard freeing a LocalAlloc'd object (security descriptor from
     /// `FwpmEngineGetSecurityInfo0`, or a merged ACL from `SetEntriesInAclW`).
@@ -410,6 +431,124 @@ mod windows {
         false
     }
 
+    /// Owned result of reading the engine DACL: keeps the BFE-allocated security
+    /// descriptor alive so the borrowed `acl` pointer stays valid.
+    struct EngineDaclRead {
+        _sd: PSECURITY_DESCRIPTOR,
+        _guard: LocalAllocGuard,
+        acl: *const ACL,
+    }
+    impl EngineDaclRead {
+        fn acl(&self) -> *const ACL {
+            self.acl
+        }
+    }
+
+    /// Read the BFP engine's current DACL via `FwpmEngineGetSecurityInfo0`.
+    /// Returns `Ok(Some(read))` on success; `Ok(None)` when the read is denied
+    /// with `ERROR_ACCESS_DENIED` (recoverable by enabling backup/restore
+    /// privileges); `Err` for any other failure.
+    fn read_engine_dacl(handle: HANDLE) -> Result<Option<EngineDaclRead>> {
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let rc = unsafe {
+            FwpmEngineGetSecurityInfo0(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc == ERROR_ACCESS_DENIED {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(Error::Policy(format!(
+                "FwpmEngineGetSecurityInfo0 failed: 0x{rc:08X}"
+            )));
+        }
+        let guard = LocalAllocGuard(sd as HLOCAL);
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0i32;
+        let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        let acl: *const ACL = if ok != 0 && present != 0 && !dacl.is_null() {
+            dacl as *const ACL
+        } else {
+            ptr::null()
+        };
+        Ok(Some(EngineDaclRead {
+            _sd: sd,
+            _guard: guard,
+            acl,
+        }))
+    }
+
+    /// Enable one privilege on the current process token (idempotent).
+    fn enable_one_privilege(token: HANDLE, name: windows_sys::core::PCWSTR) -> Result<()> {
+        let mut luid: LUID = unsafe { mem::zeroed() };
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name, &mut luid) } == 0 {
+            return Err(Error::Policy(format!(
+                "LookupPrivilegeValueW failed: error {}",
+                unsafe { GetLastError() }
+            )));
+        }
+        let mut tp: TOKEN_PRIVILEGES = unsafe { mem::zeroed() };
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0] = LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        };
+        let ok =
+            unsafe { AdjustTokenPrivileges(token, 0, &tp, 0, ptr::null_mut(), ptr::null_mut()) };
+        let gle = unsafe { GetLastError() };
+        // AdjustTokenPrivileges returns TRUE but sets ERROR_NOT_ALL_ASSIGNED
+        // when the token does not actually hold the privilege.
+        if ok == 0 || gle == ERROR_NOT_ALL_ASSIGNED {
+            return Err(Error::Policy(format!(
+                "AdjustTokenPrivileges failed (gle={gle}): install-sublayer must run \
+                 elevated as an administrator holding SeRestorePrivilege / SeTakeOwnershipPrivilege"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Enable `SeRestorePrivilege` and `SeTakeOwnershipPrivilege` on the current
+    /// process token. An elevated administrator holds these (disabled); enabling
+    /// them lets `FwpmEngineSetSecurityInfo0` and `FwpmSubLayerDeleteByKey0`
+    /// bypass a DACL that a prior broken write left denying Administrators the
+    /// WRITE_DAC / DELETE standard rights (self-heal). Idempotent.
+    fn enable_recovery_privileges() -> Result<()> {
+        let mut token: HANDLE = 0;
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Policy(format!(
+                "OpenProcessToken (recovery) failed: error {}",
+                unsafe { GetLastError() }
+            )));
+        }
+        struct TokenHandle(HANDLE);
+        impl Drop for TokenHandle {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+        let _token = TokenHandle(token);
+        enable_one_privilege(token, SE_RESTORE_NAME)?;
+        enable_one_privilege(token, SE_TAKE_OWNERSHIP_NAME)?;
+        Ok(())
+    }
+
     /// Build a self-relative security descriptor byte blob from an SDDL string,
     /// suitable for a `FWPM_CONDITION_ALE_USER_ID` condition value. Returns the
     /// owned buffer (must outlive the `FwpmFilterAdd0` call) and the
@@ -498,6 +637,12 @@ mod windows {
         /// WFP access. Must be called through a PERSISTENT engine so the
         /// sublayer survives the installer exit (persistent sublayer).
         pub fn ensure_sublayer(&self, worker_sid: &str) -> Result<()> {
+            // Enable SeRestorePrivilege / SeTakeOwnershipPrivilege up front so the
+            // engine DACL write AND the sublayer delete below can bypass a DACL
+            // that a prior broken write left denying Administrators WRITE_DAC /
+            // DELETE (self-heal a node first installed by an earlier code
+            // version). Idempotent; requires an elevated administrator token.
+            enable_recovery_privileges()?;
             // Grant engine-level open/transaction rights FIRST, so the
             // non-admin worker can drive the BFP engine at all. Then register
             // the sublayer with its delegated SD scoping filter add/remove to
@@ -512,14 +657,17 @@ mod windows {
                 description: desc.as_ptr() as _,
             };
             sub.weight = 0x7FFF;
-            // Delegated SD for the XMATR sublayer. Use explicit FWPM_ACTRL_*
-            // masks (not SDDL GA/GENERIC_ALL): WFP object access checks do not
-            // map generic rights, so a GA ACE grants nothing checkable and even
-            // admins get denied. SYSTEM and Administrators get every FWPM_ACTRL_*
-            // (0x7FF) so an elevated installer can re-manage the node; the
-            // non-admin worker gets only the sublayer rights it needs to add and
-            // remove per-task filters. `D:P` breaks inheritance so no other
-            // principal inherits rights into this sublayer.
+            // Delegated SD for the XMATR sublayer. Masks are explicit
+            // `FWPM_ACTRL_*` bits OR standard rights (not SDDL GA/GENERIC_ALL):
+            // WFP object access checks do not map generic rights, so a GA ACE
+            // grants nothing checkable; and omitting standard rights (as the
+            // 0x7FF-only mask did) strips Administrators' READ_CONTROL/WRITE_DAC,
+            // so a later re-install can neither read nor rewrite the sublayer SD.
+            // SYSTEM/Administrators get standard rights + all FWPM_ACTRL_*
+            // (0x001F07FF) so an elevated installer can re-manage the node; the
+            // worker gets READ_CONTROL + ADD|READ|ENUM|WRITE (enough to add and
+            // remove per-task filters, not WRITE_DAC). `D:P` breaks inheritance so
+            // no other principal inherits rights into this sublayer.
             let sddl = format!(
                 "D:P(A;;0x{:08X};;;SY)(A;;0x{:08X};;;BA)(A;;0x{:08X};;;{worker_sid})",
                 FWPM_ACTRL_ALL, FWPM_ACTRL_ALL, FWPM_ACTRL_SUBLAYER_WORKER
@@ -542,7 +690,10 @@ mod windows {
                 if del != 0 && del != FWP_E_SUBLAYER_NOT_FOUND {
                     return Err(Error::Policy(format!(
                         "FwpmSubLayerDeleteByKey0 failed: 0x{del:08X} \
-                         (old sublayer SD likely denies DELETE; check engine DACL verification above)"
+                         (old sublayer SD denies DELETE even with SeRestorePrivilege; \
+                         check engine DACL verification above. If 0x5, recover by running \
+                         install-sublayer once as SYSTEM — e.g. a scheduled task with /ru SYSTEM \
+                         — which bypasses the broken sublayer SD, then rerun normally)"
                     )));
                 }
                 let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
@@ -575,41 +726,40 @@ mod windows {
         /// prior broken write because `SetEntriesInAclW` replaces any existing
         /// ACE for the same trustee. Requires an elevated handle.
         pub fn set_engine_security(&self, worker_sid: &str) -> Result<()> {
-            // 1. Read the current engine security descriptor (DACL). BFE-allocated;
-            //    freed by LocalAllocGuard on scope exit.
-            let mut cur_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-            let rc = unsafe {
-                FwpmEngineGetSecurityInfo0(
-                    self.handle,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(), // sidowner (out, unused)
-                    ptr::null_mut(), // sidgroup (out, unused)
-                    ptr::null_mut(), // dacl (out, unused — extract from the SD)
-                    ptr::null_mut(), // sacl (out, unused)
-                    &mut cur_sd,
-                )
+            // 1. Read the current engine DACL so we can merge our ACEs and
+            //    preserve BFE's default ACEs (MpsSvc, network config operators,
+            //    Everyone OPEN|CLASSIFY, …). A prior broken write may have
+            //    stripped Administrators' READ_CONTROL, in which case the read is
+            //    denied with 0x5 — recover below.
+            let read = match read_engine_dacl(self.handle)? {
+                Some(r) => r,
+                None => {
+                    // Engine DACL denies us READ_CONTROL. Enable
+                    // SeRestorePrivilege + SeTakeOwnershipPrivilege (an elevated
+                    // admin holds them, disabled) to bypass the broken DACL, then
+                    // re-read so we can still merge and preserve the defaults.
+                    enable_recovery_privileges()?;
+                    match read_engine_dacl(self.handle)? {
+                        Some(r) => r,
+                        None => {
+                            return Err(Error::Policy(
+                                "cannot read the BFP engine DACL even with \
+                                 SeRestorePrivilege/SeTakeOwnershipPrivilege \
+                                 (FwpmEngineGetSecurityInfo0 → 0x5). Recover by \
+                                 running `xmatr-node supervisor install-sublayer` \
+                                 ONCE as SYSTEM (e.g. a scheduled task with /ru \
+                                 SYSTEM); SYSTEM bypasses the broken DACL and \
+                                 will rewrite it with the correct masks."
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
             };
-            if rc != ERROR_SUCCESS {
-                return Err(Error::Policy(format!(
-                    "FwpmEngineGetSecurityInfo0 failed: 0x{rc:08X}"
-                )));
-            }
-            let _cur_sd_guard = LocalAllocGuard(cur_sd as HLOCAL);
+            let old_acl = read.acl();
 
-            // 2. Borrow the current DACL (may be null → start from an empty ACL).
-            let mut present = 0i32;
-            let mut old_dacl: *mut ACL = ptr::null_mut();
-            let mut defaulted = 0i32;
-            let ok = unsafe {
-                GetSecurityDescriptorDacl(cur_sd, &mut present, &mut old_dacl, &mut defaulted)
-            };
-            let old_acl: *const ACL = if ok != 0 && present != 0 && !old_dacl.is_null() {
-                old_dacl as *const ACL
-            } else {
-                ptr::null()
-            };
-
-            // 3. Build explicit-mask entries. SET_ACCESS replaces any existing ACE
+            // 2. Build explicit-mask entries (standard rights + FWPM_ACTRL_*).
+            //    SET_ACCESS replaces any existing ACE
             //    for the same trustee (self-heals a broken GA write). SID guards
             //    stay alive until after SetEntriesInAclW returns.
             let sys = sid_from_string("S-1-5-18")?; // NT AUTHORITY\SYSTEM
@@ -621,7 +771,9 @@ mod windows {
                 explicit_access(worker.0, FWPM_ACTRL_ENGINE_WORKER, TRUSTEE_IS_USER),
             ];
 
-            // 4. Merge into a new DACL (preserves every untouched default ACE).
+            // 3. Merge into a new DACL (preserves every untouched default ACE;
+            //    if the normal read failed, the privileged re-read still lets us
+            //    preserve the defaults rather than rebuilding from scratch).
             let mut new_acl: *mut ACL = ptr::null_mut();
             let rc = unsafe {
                 SetEntriesInAclW(
@@ -638,9 +790,12 @@ mod windows {
             }
             let _new_acl_guard = LocalAllocGuard(new_acl as HLOCAL);
 
-            // 5. Apply. Only DACL_SECURITY_INFORMATION is accepted here;
-            //    PROTECTED_DACL_SECURITY_INFORMATION returns 0x8032001E.
-            let rc = unsafe {
+            // 4. Apply. Only DACL_SECURITY_INFORMATION is accepted here;
+            //    PROTECTED_DACL_SECURITY_INFORMATION returns 0x8032001E. If the
+            //    write is denied with 0x5 (WRITE_DAC was stripped from
+            //    Administrators by a prior write) and recovery privileges are not
+            //    yet enabled, enable them and retry once.
+            let mut set_rc = unsafe {
                 FwpmEngineSetSecurityInfo0(
                     self.handle,
                     DACL_SECURITY_INFORMATION,
@@ -650,53 +805,55 @@ mod windows {
                     ptr::null(),
                 )
             };
-            if rc != ERROR_SUCCESS {
+            if set_rc == ERROR_ACCESS_DENIED {
+                enable_recovery_privileges()?;
+                set_rc = unsafe {
+                    FwpmEngineSetSecurityInfo0(
+                        self.handle,
+                        DACL_SECURITY_INFORMATION,
+                        ptr::null(),
+                        ptr::null(),
+                        new_acl,
+                        ptr::null(),
+                    )
+                };
+            }
+            if set_rc != ERROR_SUCCESS {
                 return Err(Error::Policy(format!(
-                    "FwpmEngineSetSecurityInfo0 failed: 0x{rc:08X}"
+                    "FwpmEngineSetSecurityInfo0 failed: 0x{set_rc:08X}. If this is 0x5, the \
+                     engine DACL still blocks WRITE_DAC for Administrators even with \
+                     SeRestorePrivilege — recover by running install-sublayer once as SYSTEM \
+                     (e.g. a scheduled task with /ru SYSTEM)."
                 )));
             }
 
-            // 6. Verify the write actually landed: re-read the engine DACL and
+            // 5. Verify the write actually landed: re-read the engine DACL and
             //    confirm the Administrators and worker ACEs are present with the
-            //    expected explicit masks. If a prior broken `GA` write (or
-            //    something else) left the engine DACL in a state that
-            //    SetSecurityInfo silently did not fix, surface the real ACE list
-            //    so the operator can see exactly what is there.
-            let mut sd2: PSECURITY_DESCRIPTOR = ptr::null_mut();
-            let rc = unsafe {
-                FwpmEngineGetSecurityInfo0(
-                    self.handle,
-                    DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut sd2,
-                )
-            };
-            if rc != ERROR_SUCCESS {
-                return Err(Error::Policy(format!(
-                    "FwpmEngineGetSecurityInfo0 (verify) failed: 0x{rc:08X}"
-                )));
-            }
-            let _sd2_guard = LocalAllocGuard(sd2 as HLOCAL);
-            let mut present = 0i32;
-            let mut acl2: *mut ACL = ptr::null_mut();
-            let mut defaulted = 0i32;
-            unsafe { GetSecurityDescriptorDacl(sd2, &mut present, &mut acl2, &mut defaulted) };
-            let acl2: *const ACL = if present != 0 && !acl2.is_null() {
-                acl2 as *const ACL
-            } else {
-                ptr::null()
-            };
-            let ba_ok = acl_has_allow_ace(acl2, "S-1-5-32-544", FWPM_ACTRL_ALL);
-            let worker_ok = acl_has_allow_ace(acl2, worker_sid, FWPM_ACTRL_ENGINE_WORKER);
-            if !ba_ok || !worker_ok {
-                return Err(Error::Policy(format!(
-                    "engine DACL verification failed (Administrators_full={ba_ok}, \
-                     worker_masked={worker_ok}); current engine ACEs:{}",
-                    dump_acl_aces(acl2)
-                )));
+            //    expected masks. If the re-read is still denied with 0x5 the
+            //    write did not take — tell the operator to recover as SYSTEM. If
+            //    it read but the ACEs are wrong, dump the real ACE list.
+            match read_engine_dacl(self.handle)? {
+                None => {
+                    return Err(Error::Policy(
+                        "FwpmEngineSetSecurityInfo0 reported success but the engine DACL \
+                         is still not readable by Administrators (verify re-read → 0x5): \
+                         the write did not take. Recover by running install-sublayer once as \
+                         SYSTEM (e.g. a scheduled task with /ru SYSTEM)."
+                            .to_string(),
+                    ));
+                }
+                Some(verify) => {
+                    let acl2 = verify.acl();
+                    let ba_ok = acl_has_allow_ace(acl2, "S-1-5-32-544", FWPM_ACTRL_ALL);
+                    let worker_ok = acl_has_allow_ace(acl2, worker_sid, FWPM_ACTRL_ENGINE_WORKER);
+                    if !ba_ok || !worker_ok {
+                        return Err(Error::Policy(format!(
+                            "engine DACL verification failed (Administrators_full={ba_ok}, \
+                             worker_masked={worker_ok}); current engine ACEs:{}",
+                            dump_acl_aces(acl2)
+                        )));
+                    }
+                }
             }
             Ok(())
         }
