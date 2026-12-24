@@ -73,6 +73,13 @@ function New-ProbeScript {
     $taskDir = Join-Path $WorkingDir $TaskId
     New-Item -ItemType Directory -Force -Path $taskDir | Out-Null
     Set-Content -Path (Join-Path $taskDir 'probe.ps1') -Value $Body -Encoding UTF8
+    # The supervisor runs as the (non-admin) worker and calls
+    # SetNamedSecurityInfoW on this pre-created dir; that needs WRITE_DAC, which
+    # Modify does not include. Grant the worker full control so the supervisor
+    # can install the protected task DACL (it then keeps GA on the dir anyway).
+    if ($workerSid) {
+        icacls $taskDir /grant "*${workerSid}:(OI)(CI)F" | Out-Null
+    }
     return 'probe.ps1'
 }
 
