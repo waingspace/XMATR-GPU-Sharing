@@ -164,12 +164,16 @@ mod windows {
     use std::ptr;
 
     use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
+    };
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmEngineSetSecurityInfo0, FwpmFilterAdd0,
-        FwpmFilterDeleteByKey0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
-        FwpmTransactionCommit0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_ACTRL_BEGIN_READ_TXN,
-        FWPM_ACTRL_BEGIN_WRITE_TXN, FWPM_ACTRL_ENUM, FWPM_ACTRL_OPEN, FWPM_ACTRL_READ,
+        FwpmEngineClose0, FwpmEngineGetSecurityInfo0, FwpmEngineOpen0, FwpmEngineSetSecurityInfo0,
+        FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
+        FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
+        FWPM_ACTION0_0, FWPM_ACTRL_ADD, FWPM_ACTRL_ADD_LINK, FWPM_ACTRL_BEGIN_READ_TXN,
+        FWPM_ACTRL_BEGIN_WRITE_TXN, FWPM_ACTRL_CLASSIFY, FWPM_ACTRL_ENUM, FWPM_ACTRL_OPEN,
+        FWPM_ACTRL_READ, FWPM_ACTRL_READ_STATS, FWPM_ACTRL_SUBSCRIBE, FWPM_ACTRL_WRITE,
         FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
         FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
@@ -177,9 +181,13 @@ mod windows {
         FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16,
         FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0,
     };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE,
+        SET_ACCESS, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_TYPE, TRUSTEE_W,
+    };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorLength, MakeSelfRelativeSD, DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorLength, MakeSelfRelativeSD, ACL,
+        DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 
@@ -191,6 +199,94 @@ mod windows {
     pub const XMATR_SUBLAYER_GUID: GUID = GUID::from_u128(0x9f3c2a1b_7e4d_4a6c_8b01_2d5e8f0a3c77);
 
     const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+
+    /// Every WFP object-specific access right (union of all `FWPM_ACTRL_*`),
+    /// used as the explicit mask for SYSTEM/Administrators. We use specific
+    /// `FWPM_ACTRL_*` bits rather than generic-right masks (`GENERIC_ALL`/`GA`)
+    /// because WFP's engine access check does not map generic rights for the
+    /// engine object: a `GA` ACE grants nothing checkable and denies even
+    /// admins (`FwpmSubLayerAdd0` / `netsh wfp show state` → 0x00000005).
+    const FWPM_ACTRL_ALL: u32 = FWPM_ACTRL_ADD
+        | FWPM_ACTRL_ADD_LINK
+        | FWPM_ACTRL_BEGIN_READ_TXN
+        | FWPM_ACTRL_BEGIN_WRITE_TXN
+        | FWPM_ACTRL_CLASSIFY
+        | FWPM_ACTRL_ENUM
+        | FWPM_ACTRL_OPEN
+        | FWPM_ACTRL_READ
+        | FWPM_ACTRL_READ_STATS
+        | FWPM_ACTRL_SUBSCRIBE
+        | FWPM_ACTRL_WRITE; // == 0x7FF
+
+    /// Engine rights the non-admin worker needs: open the engine, read/enum, and
+    /// begin read/write transactions. Deliberately excludes machine-wide
+    /// ADD/WRITE: the worker may add filters only inside the XMATR sublayer,
+    /// whose sublayer SD grants those rights, not in other sublayers/layers.
+    const FWPM_ACTRL_ENGINE_WORKER: u32 = FWPM_ACTRL_OPEN
+        | FWPM_ACTRL_READ
+        | FWPM_ACTRL_ENUM
+        | FWPM_ACTRL_BEGIN_READ_TXN
+        | FWPM_ACTRL_BEGIN_WRITE_TXN; // == 0xEC
+
+    /// Sublayer rights the worker needs to add and remove per-task filters inside
+    /// the XMATR sublayer.
+    const FWPM_ACTRL_SUBLAYER_WORKER: u32 =
+        FWPM_ACTRL_ADD | FWPM_ACTRL_READ | FWPM_ACTRL_ENUM | FWPM_ACTRL_WRITE;
+
+    /// RAII guard freeing a LocalAlloc'd object (security descriptor from
+    /// `FwpmEngineGetSecurityInfo0`, or a merged ACL from `SetEntriesInAclW`).
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// RAII guard freeing a SID allocated by `ConvertStringSidToSidW`.
+    struct SidGuard(windows_sys::Win32::Foundation::PSID);
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+
+    fn sid_from_string(s: &str) -> Result<SidGuard> {
+        let wide = to_wide(s);
+        let mut sid: windows_sys::Win32::Foundation::PSID = ptr::null_mut();
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+        if ok == 0 || sid.is_null() {
+            return Err(Error::Policy(format!(
+                "ConvertStringSidToSidW failed for '{s}': error {}",
+                unsafe { GetLastError() }
+            )));
+        }
+        Ok(SidGuard(sid))
+    }
+
+    /// Build one `EXPLICIT_ACCESS_W` entry (access-allowed, no inheritance) for a
+    /// trustee identified by SID, granting the specific `FWPM_ACTRL_*` mask.
+    fn explicit_access(
+        sid: windows_sys::Win32::Foundation::PSID,
+        mask: u32,
+        kind: TRUSTEE_TYPE,
+    ) -> EXPLICIT_ACCESS_W {
+        EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: kind,
+                ptstrName: sid as *mut u16,
+            },
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         let mut v: Vec<u16> = OsStr::new(s).encode_wide().collect();
@@ -300,13 +396,42 @@ mod windows {
                 description: desc.as_ptr() as _,
             };
             sub.weight = 0x7FFF;
-            // Delegated SD: SYSTEM + the node worker service account get full
-            // control; inheritance broken so no other principal can add filters.
-            let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{worker_sid})");
+            // Delegated SD for the XMATR sublayer. Use explicit FWPM_ACTRL_*
+            // masks (not SDDL GA/GENERIC_ALL): WFP object access checks do not
+            // map generic rights, so a GA ACE grants nothing checkable and even
+            // admins get denied. SYSTEM and Administrators get every FWPM_ACTRL_*
+            // (0x7FF) so an elevated installer can re-manage the node; the
+            // non-admin worker gets only the sublayer rights it needs to add and
+            // remove per-task filters. `D:P` breaks inheritance so no other
+            // principal inherits rights into this sublayer.
+            let sddl = format!(
+                "D:P(A;;0x{:08X};;;SY)(A;;0x{:08X};;;BA)(A;;0x{:08X};;;{worker_sid})",
+                FWPM_ACTRL_ALL, FWPM_ACTRL_ALL, FWPM_ACTRL_SUBLAYER_WORKER
+            );
             let sd_guard = sddl_to_security_descriptor(&sddl)?;
             self.txn(|_| {
                 let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
-                if rc != 0 && rc != FWP_E_ALREADY_EXISTS {
+                if rc == FWP_E_ALREADY_EXISTS {
+                    // FwpmSubLayerAdd0 does not update an existing object's
+                    // delegated SD, and `netsh wfp delete sublayer` does not
+                    // exist on Windows, so delete by key and re-add to apply the
+                    // corrected SD (idempotent re-install).
+                    let del =
+                        unsafe { FwpmSubLayerDeleteByKey0(self.handle, &XMATR_SUBLAYER_GUID) };
+                    if del != 0 {
+                        return Err(Error::Policy(format!(
+                            "FwpmSubLayerDeleteByKey0 failed: 0x{del:08X}"
+                        )));
+                    }
+                    let rc = unsafe { FwpmSubLayerAdd0(self.handle, &sub, sd_guard.as_ptr()) };
+                    if rc != 0 {
+                        return Err(Error::Policy(format!(
+                            "FwpmSubLayerAdd0 (recreate) failed: 0x{rc:08X}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                if rc != 0 {
                     return Err(Error::Policy(format!(
                         "FwpmSubLayerAdd0 failed: 0x{rc:08X}"
                     )));
@@ -317,51 +442,100 @@ mod windows {
         }
 
         /// Grant the worker account the engine-level rights it needs to open the
-        /// BFP engine and run read/write transactions. Without this, the
-        /// sublayer's delegated SD only governs sublayer/filter *objects* —
+        /// BFP engine and run read/write transactions, without clobbering the
+        /// default engine DACL.
+        ///
         /// `FwpmEngineOpen0`/`FwpmTransactionBegin0` are checked against the BFP
         /// engine's own DACL, which by default denies non-admins
-        /// (`FwpmTransactionBegin0 failed: 0x00000005` / ERROR_ACCESS_DENIED).
+        /// (`FwpmTransactionBegin0 failed: 0x00000005`). Earlier we *replaced*
+        /// that DACL with SDDL `GA` (GENERIC_ALL) ACEs, but WFP's engine access
+        /// check does not map generic rights, so even Administrators were denied
+        /// (`FwpmSubLayerAdd0` / `netsh wfp show state` → 0x00000005).
         ///
-        /// Least privilege: only OPEN + READ + ENUM + BEGIN_READ_TXN +
-        /// BEGIN_WRITE_TXN for the worker. I deliberately do NOT grant the
-        /// machine-wide WRITE/ADD bits, so the worker can add/remove filters
-        /// only inside the delegated XMATR sublayer (whose SD it owns), not in
-        /// arbitrary other sublayers/layers. Requires an elevated handle.
+        /// Correct approach: read the current engine DACL and merge in explicit
+        /// `FWPM_ACTRL_*` ACEs for SYSTEM / Administrators (full) and the worker
+        /// (minimal) via `SetEntriesInAclW`. This preserves every default ACE BFE
+        /// installs (MpsSvc, network config operators, Everyone OPEN|CLASSIFY,
+        /// …) so Windows Firewall and `netsh wfp` keep working, and self-heals a
+        /// prior broken write because `SetEntriesInAclW` replaces any existing
+        /// ACE for the same trustee. Requires an elevated handle.
         pub fn set_engine_security(&self, worker_sid: &str) -> Result<()> {
-            let worker_rights = FWPM_ACTRL_OPEN
-                | FWPM_ACTRL_READ
-                | FWPM_ACTRL_ENUM
-                | FWPM_ACTRL_BEGIN_READ_TXN
-                | FWPM_ACTRL_BEGIN_WRITE_TXN;
-            // Protected DACL: SYSTEM + Administrators keep full control; the
-            // worker gets only the rights above. Inheritance is broken (D:P) so
-            // no other principal is granted engine access implicitly.
-            //
-            // NOTE: FwpmEngineSetSecurityInfo0 rejects PROTECTED_DACL_SECURITY_INFORMATION
-            // (returns 0x8032001E = FWP_E_INVALID_FLAGS); only DACL_SECURITY_INFORMATION
-            // is accepted. The engine object has no parent container to inherit from,
-            // so the explicit ACE set is already the effective minimal-permission DACL.
-            let sddl =
-                format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{worker_rights:08x};;;{worker_sid})");
-            let sd_guard = sddl_to_security_descriptor(&sddl)?;
-            let dacl = sd_guard.dacl_ptr();
-            if dacl.is_null() {
+            // 1. Read the current engine security descriptor (DACL). BFE-allocated;
+            //    freed by LocalAllocGuard on scope exit.
+            let mut cur_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let rc = unsafe {
+                FwpmEngineGetSecurityInfo0(
+                    self.handle,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(), // sidowner (out, unused)
+                    ptr::null_mut(), // sidgroup (out, unused)
+                    ptr::null_mut(), // dacl (out, unused — extract from the SD)
+                    ptr::null_mut(), // sacl (out, unused)
+                    &mut cur_sd,
+                )
+            };
+            if rc != ERROR_SUCCESS {
                 return Err(Error::Policy(format!(
-                    "engine SDDL produced no DACL: {sddl}"
+                    "FwpmEngineGetSecurityInfo0 failed: 0x{rc:08X}"
                 )));
             }
+            let _cur_sd_guard = LocalAllocGuard(cur_sd as HLOCAL);
+
+            // 2. Borrow the current DACL (may be null → start from an empty ACL).
+            let mut present = 0i32;
+            let mut old_dacl: *mut ACL = ptr::null_mut();
+            let mut defaulted = 0i32;
+            let ok = unsafe {
+                GetSecurityDescriptorDacl(cur_sd, &mut present, &mut old_dacl, &mut defaulted)
+            };
+            let old_acl: *const ACL = if ok != 0 && present != 0 && !old_dacl.is_null() {
+                old_dacl as *const ACL
+            } else {
+                ptr::null()
+            };
+
+            // 3. Build explicit-mask entries. SET_ACCESS replaces any existing ACE
+            //    for the same trustee (self-heals a broken GA write). SID guards
+            //    stay alive until after SetEntriesInAclW returns.
+            let sys = sid_from_string("S-1-5-18")?; // NT AUTHORITY\SYSTEM
+            let ba = sid_from_string("S-1-5-32-544")?; // BUILTIN\Administrators
+            let worker = sid_from_string(worker_sid)?;
+            let entries = [
+                explicit_access(sys.0, FWPM_ACTRL_ALL, TRUSTEE_IS_USER),
+                explicit_access(ba.0, FWPM_ACTRL_ALL, TRUSTEE_IS_GROUP),
+                explicit_access(worker.0, FWPM_ACTRL_ENGINE_WORKER, TRUSTEE_IS_USER),
+            ];
+
+            // 4. Merge into a new DACL (preserves every untouched default ACE).
+            let mut new_acl: *mut ACL = ptr::null_mut();
+            let rc = unsafe {
+                SetEntriesInAclW(
+                    entries.len() as u32,
+                    entries.as_ptr(),
+                    old_acl,
+                    &mut new_acl,
+                )
+            };
+            if rc != ERROR_SUCCESS || new_acl.is_null() {
+                return Err(Error::Policy(format!(
+                    "SetEntriesInAclW (engine DACL) failed: 0x{rc:08X}"
+                )));
+            }
+            let _new_acl_guard = LocalAllocGuard(new_acl as HLOCAL);
+
+            // 5. Apply. Only DACL_SECURITY_INFORMATION is accepted here;
+            //    PROTECTED_DACL_SECURITY_INFORMATION returns 0x8032001E.
             let rc = unsafe {
                 FwpmEngineSetSecurityInfo0(
                     self.handle,
                     DACL_SECURITY_INFORMATION,
                     ptr::null(),
                     ptr::null(),
-                    dacl,
+                    new_acl,
                     ptr::null(),
                 )
             };
-            if rc != 0 {
+            if rc != ERROR_SUCCESS {
                 return Err(Error::Policy(format!(
                     "FwpmEngineSetSecurityInfo0 failed: 0x{rc:08X}"
                 )));
