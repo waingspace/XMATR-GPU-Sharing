@@ -149,20 +149,20 @@ $cred = Get-Credential -UserName xmatr-worker -Message "Run probes as xmatr-work
 
 ### Reinstalling the sublayer after a worker-SID change
 
-`install-sublayer` registers the sublayer once with a delegated SD granting the
-`xmatr-worker` SID add/remove rights. `FwpmSubLayerAdd0` returns
-`FWP_E_ALREADY_EXISTS` when the sublayer already exists and **does not update
-its delegated SD**, so re-running `install-sublayer --worker-sid <new-sid>`
-after the worker account (or its SID) changes is a no-op: the old SID keeps the
-rights and the new one cannot manage filters (W-05/W-10 regress).
+`install-sublayer` is idempotent: it registers the XMATR sublayer with a
+delegated SD granting the `xmatr-worker` SID add/remove rights. If the sublayer
+already exists (`FwpmSubLayerAdd0` returns `FWP_E_ALREADY_EXISTS`, which does
+**not** update an existing object's delegated SD), `install-sublayer` deletes it
+by key (`FwpmSubLayerDeleteByKey0`) and re-adds it, so the corrected delegated
+SD — including a changed worker SID — always applies. (`netsh wfp delete
+sublayer` does not exist on Windows, so this is handled inside the binary.)
 
-When the worker SID changes, **delete the existing sublayer first**, then
-reinstall:
+To change the worker account (or its SID), just re-run the install step with the
+new SID:
 
 ```powershell
-# Elevated. Remove by the fixed XMATR sublayer GUID.
-netsh wfp delete sublayer "{9f3c2a1b-7e4d-4a6c-8b01-2d5e8f0a3c77}"
-# Then reinstall with the new worker SID (step 2 above).
+# Elevated. Reinstalls (deletes + re-adds) the sublayer with the new worker SID.
+.\target\release\xmatr-node.exe supervisor install-sublayer --worker-sid $newWorkerSid
 ```
 
 The harness prints a `W-01 .. W-10` PASS/FAIL/MANUAL table and exits 0 only when
