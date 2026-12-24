@@ -77,7 +77,7 @@ mod windows {
     impl JobObject {
         pub fn create(config: &JobConfig) -> Result<Self> {
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-            if handle.is_null() {
+            if handle == 0 {
                 return Err(Error::Policy(format!(
                     "CreateJobObjectW failed: error {}",
                     unsafe { GetLastError() }
@@ -156,7 +156,7 @@ mod windows {
                     | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
                 Anonymous: unsafe { mem::zeroed() },
             };
-            unsafe { info.Anonymous.CpuRate = config.cpu_rate };
+            info.Anonymous.CpuRate = config.cpu_rate;
             let ok = unsafe {
                 SetInformationJobObject(
                     self.handle,

@@ -20,7 +20,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::error::{Error, Result};
+#[cfg(not(windows))]
+use crate::error::Error;
+use crate::error::Result;
 
 /// `xmatr-node supervisor ...` — drive the per-task isolation controls.
 #[derive(Parser, Debug)]
@@ -124,11 +126,22 @@ fn run_probe(args: RunArgs) -> Result<i32> {
 fn install_sublayer(worker_sid: &str) -> Result<i32> {
     let engine = wfp::WfpEngine::open_persistent()?;
     engine.ensure_sublayer(worker_sid)?;
-    println!(
-        "XMATR WFP sublayer registered (GUID {:?}); worker {}",
-        wfp::XMATR_SUBLAYER_GUID,
-        worker_sid
+    let g = wfp::XMATR_SUBLAYER_GUID;
+    let guid_str = format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
     );
+    println!("XMATR WFP sublayer registered (GUID {guid_str}); worker {worker_sid}",);
     Ok(0)
 }
 

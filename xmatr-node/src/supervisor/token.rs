@@ -44,15 +44,18 @@ mod windows {
         ConvertSidToStringSidW, ConvertStringSidToSidW,
     };
     use windows_sys::Win32::Security::{
-        CopySid, CreateRestrictedToken, GetLengthSid, GetTokenInformation, OpenProcessToken,
-        SetTokenInformation, TokenGroups, TokenIntegrityLevel, TokenUser,
-        CREATE_RESTRICTED_TOKEN_FLAGS, DISABLE_MAX_PRIVILEGE, SE_GROUP_USE_FOR_DENY_ONLY,
-        SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_GROUPS,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        CopySid, CreateRestrictedToken, GetLengthSid, GetTokenInformation, SetTokenInformation,
+        TokenGroups, TokenIntegrityLevel, TokenUser, CREATE_RESTRICTED_TOKEN_FLAGS,
+        DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT,
+        TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TOKEN_USER,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::SystemServices::{
+        SE_GROUP_INTEGRITY, SE_GROUP_USE_FOR_DENY_ONLY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    const SE_GROUP_USE_FOR_DENY_ONLY_ATTR: u32 = SE_GROUP_USE_FOR_DENY_ONLY;
+    const SE_GROUP_USE_FOR_DENY_ONLY_ATTR: u32 = SE_GROUP_USE_FOR_DENY_ONLY as u32;
     // S-1-16-8192 = Medium Mandatory Level (W-01: token integrity must be Medium).
     const MEDIUM_INTEGRITY_SID: &str = "S-1-16-8192";
 
@@ -73,7 +76,7 @@ mod windows {
     }
 
     pub fn current_user_sid_string() -> Result<String> {
-        let mut proc_token: HANDLE = ptr::null_mut();
+        let mut proc_token: HANDLE = 0;
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token) };
         if ok == 0 {
             return Err(Error::Policy(format!(
@@ -115,7 +118,7 @@ mod windows {
         /// deny-only. The user SID remains enabled for the normal access check;
         /// only `task_sid` participates in the restricting-SID check.
         pub fn build(task_sid: &str) -> Result<Self> {
-            let mut proc_token: HANDLE = ptr::null_mut();
+            let mut proc_token: HANDLE = 0;
             let access: TOKEN_ACCESS_MASK = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
             let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut proc_token) };
             if ok == 0 {
@@ -143,7 +146,7 @@ mod windows {
                     Attributes: 0,
                 }];
 
-                let mut new_token: HANDLE = ptr::null_mut();
+                let mut new_token: HANDLE = 0;
                 let flags: CREATE_RESTRICTED_TOKEN_FLAGS = DISABLE_MAX_PRIVILEGE;
                 let ok = unsafe {
                     CreateRestrictedToken(
@@ -158,7 +161,7 @@ mod windows {
                         &mut new_token,
                     )
                 };
-                if ok == 0 || new_token.is_null() {
+                if ok == 0 || new_token == 0 {
                     return Err(Error::Policy(format!(
                         "CreateRestrictedToken failed: error {}",
                         unsafe { GetLastError() }
@@ -181,7 +184,7 @@ mod windows {
             let mut tia = TOKEN_MANDATORY_LABEL {
                 Label: SID_AND_ATTRIBUTES {
                     Sid: guard.0,
-                    Attributes: SE_GROUP_INTEGRITY,
+                    Attributes: SE_GROUP_INTEGRITY as u32,
                 },
             };
             let ok = unsafe {
@@ -307,14 +310,6 @@ mod windows {
             .collect()
     }
 
-    // Mandatory label struct used for integrity-level assignment. Windows API
-    // type `TOKEN_MANDATORY_LABEL`; not exported by windows-sys 0.52 in all
-    // feature sets, so defined locally to match the ABI.
-    #[repr(C)]
-    struct TOKEN_MANDATORY_LABEL {
-        Label: SID_AND_ATTRIBUTES,
-    }
-    const SE_GROUP_INTEGRITY: u32 = 0x00000020;
     const _TOKEN_INFO_CLASS_CHECK: TOKEN_INFORMATION_CLASS = TokenIntegrityLevel;
 }
 

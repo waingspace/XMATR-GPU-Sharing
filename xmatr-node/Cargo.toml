@@ -38,6 +38,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Rpc",
+    "Win32_System_SystemServices",
     "Win32_Storage_FileSystem",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
 ] }

@@ -30,6 +30,21 @@ use super::wfp::build_task_filters;
 #[cfg(windows)]
 use super::wfp::WfpEngine;
 
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+#[cfg(windows)]
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+
 /// Configuration for launching one task Runtime under isolation.
 #[derive(Debug, Clone)]
 pub struct TaskLaunch {
@@ -191,16 +206,9 @@ fn launch_inner(_cfg: &TaskLaunch) -> Result<TaskProcess> {
 
 #[cfg(windows)]
 fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
-    };
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CreateProcessAsUserW, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
@@ -269,10 +277,9 @@ fn launch_inner(cfg: &TaskLaunch) -> Result<TaskProcess> {
         )));
     }
 
-    job.assign_process(pi.hProcess).map_err(|e| {
+    job.assign_process(pi.hProcess).inspect_err(|_| {
         unsafe { CloseHandle(pi.hProcess) };
         unsafe { CloseHandle(pi.hThread) };
-        e
     })?;
     unsafe { ResumeThread(pi.hThread) };
 

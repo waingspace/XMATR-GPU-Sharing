@@ -219,13 +219,8 @@ mod windows {
                 )
             };
             if ok != 0 {
-                return Ok((
-                    buf,
-                    FWP_BYTE_BLOB {
-                        size: needed,
-                        data: buf.as_mut_ptr(),
-                    },
-                ));
+                let data = buf.as_mut_ptr();
+                return Ok((buf, FWP_BYTE_BLOB { size: needed, data }));
             }
             let gle = unsafe { GetLastError() };
             if gle == ERROR_INSUFFICIENT_BUFFER && attempts < 3 && needed > len {
@@ -266,7 +261,7 @@ mod windows {
             let mut session = unsafe { mem::zeroed::<FWPM_SESSION0>() };
             session.flags = flags.unwrap_or(0);
             session.txnWaitTimeoutInMSec = 5000;
-            let mut handle: HANDLE = ptr::null_mut();
+            let mut handle: HANDLE = 0;
             let rc = unsafe {
                 FwpmEngineOpen0(
                     ptr::null(),
@@ -276,7 +271,7 @@ mod windows {
                     &mut handle,
                 )
             };
-            if rc != 0 || handle.is_null() {
+            if rc != 0 || handle == 0 {
                 return Err(Error::Policy(format!("FwpmEngineOpen0 failed: 0x{rc:08X}")));
             }
             Ok(Self { handle })
@@ -310,6 +305,7 @@ mod windows {
                 }
                 Ok(())
             })
+            .map(|_| ())
         }
 
         /// Add the per-task permit/block filters, each scoped to `task_sid` via
@@ -374,7 +370,7 @@ mod windows {
             let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(3);
             conditions.push(cond_user);
             let mut remote_conditions = 0usize;
-            if let Some(ep) = filter.remote {
+            if let Some(ep) = &filter.remote {
                 if let std::net::IpAddr::V4(v4) = ep.ip {
                     let mut cond_addr = unsafe { mem::zeroed::<FWPM_FILTER_CONDITION0>() };
                     cond_addr.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
@@ -436,7 +432,7 @@ mod windows {
             };
 
             let mut id: u64 = 0;
-            let rc = unsafe { FwpmFilterAdd0(self.handle, &f, ptr::null(), &mut id) };
+            let rc = unsafe { FwpmFilterAdd0(self.handle, &f, ptr::null_mut(), &mut id) };
             // Keep all condition-owned buffers alive until after the call.
             let _ = (&conditions, &name, &desc, &user_buf, &user_blob);
             if rc != 0 {

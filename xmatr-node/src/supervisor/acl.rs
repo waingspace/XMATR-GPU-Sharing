@@ -84,8 +84,8 @@ mod windows {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR,
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
 
     /// RAII guard freeing a security descriptor allocated by
@@ -126,9 +126,9 @@ mod windows {
     }
 
     /// Extract the DACL pointer from a self-relative security descriptor.
-    unsafe fn descriptor_dacl(sd: PSECURITY_DESCRIPTOR) -> *const std::ffi::c_void {
+    unsafe fn descriptor_dacl(sd: PSECURITY_DESCRIPTOR) -> *const ACL {
         let mut present = 0i32;
-        let mut dacl: *mut std::ffi::c_void = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
         let mut defaulted = 0i32;
         let ok = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
         if ok == 0 || present == 0 || dacl.is_null() {
@@ -155,13 +155,13 @@ mod windows {
                 wide.as_mut_ptr(),
                 SE_FILE_OBJECT,
                 PROTECTED_DACL,
-                ptr::null(),
-                ptr::null(),
-                dacl as *const _,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
                 ptr::null(),
             )
         };
-        if rc != ERROR_SUCCESS as u32 {
+        if rc != ERROR_SUCCESS {
             return Err(Error::Policy(format!(
                 "SetNamedSecurityInfoW on {} failed: error {}",
                 path.display(),
