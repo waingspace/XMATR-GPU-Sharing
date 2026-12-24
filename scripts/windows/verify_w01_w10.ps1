@@ -58,6 +58,24 @@ function Test-Administrator {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# Start-Process -Credential uses CreateProcessWithLogonW, whose command line is
+# limited to 1024 characters. Long inline `powershell -Command <script>` probes
+# therefore fail with "The parameter is incorrect" before the supervisor runs.
+# Write probes to probe.ps1 inside the task's own temp dir (the supervisor
+# rewrites that dir's protected DACL to include the task SID, inherited by the
+# pre-created file) and invoke them with `-File probe.ps1` to keep the command
+# line short.
+function New-ProbeScript {
+    param(
+        [string]$TaskId,
+        [string]$Body
+    )
+    $taskDir = Join-Path $WorkingDir $TaskId
+    New-Item -ItemType Directory -Force -Path $taskDir | Out-Null
+    Set-Content -Path (Join-Path $taskDir 'probe.ps1') -Value $Body -Encoding UTF8
+    return 'probe.ps1'
+}
+
 function Invoke-Probe {
     param(
         [string]$TaskId,
@@ -71,11 +89,13 @@ function Invoke-Probe {
         Set-Content -Path $limitsFile -Value $LimitsJson -Encoding ASCII
     }
 
+    $probeFile = New-ProbeScript -TaskId $TaskId -Body $Command
     $argList = @('supervisor', 'run', '--task-id', $TaskId, '--working-dir', $WorkingDir)
     if ($limitsFile) { $argList += @('--limits-json', $limitsFile) }
     foreach ($ep in $AllowEndpoint) { $argList += @('--allow-endpoint', $ep) }
-    $argList += @('--', 'powershell', '-NoProfile', '-Command', $Command)
+    $argList += @('--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probeFile)
 
+    $taskDir = Join-Path $WorkingDir $TaskId
     if ($WorkerCredential) {
         $outFile = Join-Path $WorkingDir "out-$TaskId.txt"
         $errFile = Join-Path $WorkingDir "err-$TaskId.txt"
@@ -84,12 +104,25 @@ function Invoke-Probe {
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
         $code = $p.ExitCode
         $out = if (Test-Path $outFile) { Get-Content $outFile } else { @() }
+        $errText = if (Test-Path $errFile) { (Get-Content $errFile -Raw) } else { '' }
+        if ($code -ne 0 -and $out) {
+            Write-Host ("    [stdout {0}] {1}" -f $TaskId, (($out -join "`n").Trim()))
+        }
+        if ($errText) {
+            Write-Host ("    [stderr {0}] {1}" -f $TaskId, $errText.Trim())
+        }
         Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
-        return [pscustomobject]@{ ExitCode = $code; Stdout = ($out -join "`n") }
+        if (Test-Path $taskDir) { Remove-Item $taskDir -Recurse -Force -ErrorAction SilentlyContinue }
+        return [pscustomobject]@{ ExitCode = $code; Stdout = ($out -join "`n"); Stderr = $errText }
     }
 
     $out = & $XmatrNode @argList 2>&1
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = ($out -join "`n") }
+    $code = $LASTEXITCODE
+    if ($code -ne 0 -and $out) {
+        Write-Host ("    [output {0}] {1}" -f $TaskId, (($out -join "`n").Trim()))
+    }
+    if (Test-Path $taskDir) { Remove-Item $taskDir -Recurse -Force -ErrorAction SilentlyContinue }
+    return [pscustomobject]@{ ExitCode = $code; Stdout = ($out -join "`n"); Stderr = '' }
 }
 
 # ---------------------------------------------------------------------------
@@ -385,12 +418,13 @@ try {
     Complete-CrossProbe 3 ("Other|{0}|{1}" -f $_.Exception.GetType().FullName, $_.Exception.Message) $client
 }
 '@
-$pipeBArg = @('supervisor', 'run', '--task-id', 'w04-pipe-b', '--working-dir', $WorkingDir,
-              '--', 'powershell', '-NoProfile', '-Command', $w04pipeB)
 $pipeBOut = Join-Path $WorkingDir 'w04-pipe-b-out.txt'
 $pipeBErr = Join-Path $WorkingDir 'w04-pipe-b-err.txt'
 $pipeBProc = $null
 if ($pipeAReady) {
+    $probePipeB = New-ProbeScript -TaskId 'w04-pipe-b' -Body $w04pipeB
+    $pipeBArg = @('supervisor', 'run', '--task-id', 'w04-pipe-b', '--working-dir', $WorkingDir,
+                  '--', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probePipeB)
     if ($WorkerCredential) {
         $pipeBProc = Start-Process -FilePath $XmatrNode -ArgumentList $pipeBArg -Credential $WorkerCredential `
             -NoNewWindow -RedirectStandardOutput $pipeBOut -RedirectStandardError $pipeBErr -PassThru
